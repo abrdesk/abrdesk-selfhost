@@ -20,6 +20,11 @@ security notes): [deploy/selfhost/README.md](deploy/selfhost/README.md).
 
 On Kubernetes: [the Helm chart](deploy/helm/abrdesk/README.md).
 
+## The desktop of the server itself
+
+To see a Linux server's own desktop in your browser, without Docker and without a panel:
+[vps-desktop/](vps-desktop/README.md), or the guide at https://abrdesk.com/docs/server-desktop/.
+
 ## License
 
 abrdesk is licensed under the Business Source License 1.1 (see [LICENSE](LICENSE)).
