@@ -1,0 +1,104 @@
+#!/usr/bin/python3
+"""Keeps the X clipboard answering when the RDP client is gone.
+
+xrdp-chansrv 0.10.1 (Debian 13) keeps owning CLIPBOARD after the RDP client disconnects,
+but stops answering requests for it. Every app that reads the clipboard (paste, Klipper,
+Chrome) then waits until its own timeout; on the server desktop Chrome's paste stayed
+broken even after the client reconnected (2026-10-16, reproduced on a test desktop:
+`xclip -t TARGETS -o` hangs right after the client leaves).
+
+Every 0.5 s this checks the owner. While it answers, the last text is remembered (read only
+after the clipboard changed, as reported by XFixes, so a connected client is not asked for
+its clipboard all the time). When the owner stops answering twice in a row, xclip takes
+the clipboard over with that text; the next RDP connection or copy in any app takes it back
+as usual. It acts within about a second, because an app that reads the clipboard while the
+owner is stuck can stay broken: the desktop's Chrome lost paste and its right-click menus
+(both read the clipboard), while a new Chrome on the same desktop worked.
+Run from ~/.xsession inside the X session.
+"""
+import ctypes
+import ctypes.util
+import subprocess
+import sys
+import time
+
+INTERVAL = 0.5
+PROBE_TIMEOUT = 0.5    # a working owner answers TARGETS in a few ms
+
+x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library('X11'))
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XInternAtom.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x11.XGetSelectionOwner.restype = ctypes.c_ulong
+x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XDefaultRootWindow.restype = ctypes.c_ulong
+x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+x11.XPending.argtypes = [ctypes.c_void_p]
+x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+xfixes = ctypes.cdll.LoadLibrary(ctypes.util.find_library('Xfixes'))
+xfixes.XFixesQueryExtension.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+xfixes.XFixesSelectSelectionInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+SET_SELECTION_OWNER_NOTIFY_MASK = 1
+
+
+def xclip(args, data=None, timeout=PROBE_TIMEOUT):
+    """-> (answered, stdout bytes). answered=False when the owner did not reply in time."""
+    try:
+        r = subprocess.run(['xclip', '-selection', 'clipboard'] + args, input=data,
+                           capture_output=True, timeout=timeout)
+        return True, r.stdout if r.returncode == 0 else b''
+    except subprocess.TimeoutExpired:
+        return False, b''
+
+
+def take_over(text):
+    # xclip forks and keeps serving until another client owns the clipboard
+    subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=text, timeout=5,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    display = None
+    while display is None:
+        display = x11.XOpenDisplay(None)
+        if not display:
+            display = None
+            time.sleep(INTERVAL)
+    clipboard = x11.XInternAtom(display, b'CLIPBOARD', 0)
+    # Every change of the clipboard (also a new copy by the same owner window) -> an event
+    event_base, error_base = ctypes.c_int(), ctypes.c_int()
+    xfixes.XFixesQueryExtension(display, ctypes.byref(event_base), ctypes.byref(error_base))
+    xfixes.XFixesSelectSelectionInput(display, x11.XDefaultRootWindow(display), clipboard,
+                                      SET_SELECTION_OWNER_NOTIFY_MASK)
+    event = ctypes.create_string_buffer(256)    # XEvent is 192 bytes
+    changed, last_text, misses = True, b'', 0
+    while True:
+        time.sleep(INTERVAL)
+        while x11.XPending(display):
+            x11.XNextEvent(display, event)
+            changed = True
+        owner = x11.XGetSelectionOwner(display, clipboard)
+        if not owner:
+            misses = 0
+            continue
+        answered, targets = xclip(['-t', 'TARGETS', '-o'])
+        if answered:
+            misses = 0
+            if changed and (b'UTF8_STRING' in targets or b'STRING' in targets):
+                ok, text = xclip(['-o'], timeout=3)
+                if ok:
+                    changed = False
+                    if text:
+                        last_text = text
+            continue
+        misses += 1
+        if misses >= 2:
+            print(f'udesk-clipguard: clipboard owner 0x{owner:x} does not answer; taking over',
+                  file=sys.stderr, flush=True)
+            take_over(last_text)
+            misses = 0
+
+
+if __name__ == '__main__':
+    main()

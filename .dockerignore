@@ -1,0 +1,11 @@
+# Only orchestrator/Dockerfile builds from the repository root; it copies web/desktops.js
+# and orchestrator/*.js. data/ holds desktops' files (some unreadable to the builder).
+data/
+.git/
+**/node_modules/
+dashboard/
+web/app/
+**/.env*
+**/*.key
+**/*.pem
+**/secrets/

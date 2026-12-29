@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Computers · abrdesk</title>
+<link rel="stylesheet" href="/panel/panel.css">
+</head>
+<body>
+<header class="top">
+  <h1>Your computers</h1>
+  <button type="button" id="signout" class="ghost">Sign out</button>
+</header>
+
+<main>
+  <p id="error" class="error" role="alert" hidden></p>
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+
+  <section aria-labelledby="new-title" class="card">
+    <h2 id="new-title">New computer</h2>
+    <form id="create">
+      <div class="field">
+        <label for="new-name">Name</label>
+        <input id="new-name" name="name" type="text" maxlength="40" required autocomplete="off" aria-describedby="new-name-help">
+        <p id="new-name-help" class="help">Up to 40 characters. You can see it only here.</p>
+      </div>
+      <div class="field">
+        <label for="new-kind">System</label>
+        <select id="new-kind" name="kind">
+          <option value="plasma">Linux (KDE Plasma)</option>
+          <option value="windows" disabled>Windows (not available in self-host yet)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="new-tier">Size</label>
+        <select id="new-tier" name="tier">
+          <option value="standard">Standard: 2 CPU, 4 GB memory, 20 GB disk</option>
+          <option value="pro">Pro: 4 CPU, 8 GB memory, 40 GB disk</option>
+          <option value="max">Max: 8 CPU, 16 GB memory, 50 GB disk</option>
+        </select>
+      </div>
+      <button type="submit" class="primary">Create computer</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="list-title" class="card">
+    <h2 id="list-title">Computers</h2>
+    <p id="empty" class="help" hidden>No computers yet.</p>
+    <ul id="list" class="list"></ul>
+  </section>
+</main>
+
+<script src="/panel/panel.js"></script>
+</body>
+</html>

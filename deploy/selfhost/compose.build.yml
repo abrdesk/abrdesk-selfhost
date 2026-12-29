@@ -1,0 +1,20 @@
+# For people who change the code: builds the images from this checkout in place of downloading them.
+#   docker compose -f compose.yml -f compose.build.yml up -d --build
+services:
+  setup:
+    image: abrdesk-web:dev
+    pull_policy: never
+  gateway:
+    image: abrdesk-web:dev
+    build: {context: ../../web}
+  orchestrator:
+    image: abrdesk-orchestrator:dev
+    build: {context: ../.., dockerfile: orchestrator/Dockerfile}
+    environment:
+      - PLASMA_IMAGE=abrdesk-plasma:dev
+  firewall:
+    image: abrdesk-firewall:dev
+    build: {context: ./firewall}
+  desktop-image:
+    image: abrdesk-plasma:dev
+    build: {context: ../../desktop/plasma}

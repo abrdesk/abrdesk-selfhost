@@ -1,0 +1,160 @@
+{
+  "_": "The whole contract of the apps' problem reports (docs/monitoring/device-reports.md). The gateway (web/device-reports.js) checks every report against it; the Android app and the connector test their reports against it. Every value is a word of a list, a release of the list, a whole number in a range, a whole minute or a counter's step: no field can hold free text or a value the device chooses freely. A new field, word or release is a change of this file, reviewed for privacy.",
+  "max_events": 20,
+  "max_age_ms": 604800000,
+  "buckets": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    50,
+    100,
+    200,
+    500,
+    1000,
+    2000,
+    5000,
+    10000,
+    20000,
+    50000,
+    100000,
+    200000,
+    500000,
+    1000000,
+    2000000,
+    5000000,
+    10000000,
+    20000000,
+    50000000,
+    100000000,
+    200000000,
+    500000000,
+    1000000000
+  ],
+  "top": {
+    "app": {
+      "enum": [
+        "android",
+        "connector"
+      ]
+    },
+    "version": {
+      "release": [
+        "1.81.0", "1.82.0"
+      ]
+    },
+    "os": {
+      "enum": [
+        "android",
+        "linux",
+        "windows",
+        "macos"
+      ]
+    },
+    "api": {
+      "int": [
+        21,
+        100
+      ],
+      "optional": true
+    },
+    "brand": {
+      "enum": [
+        "samsung",
+        "xiaomi",
+        "google",
+        "oppo",
+        "vivo",
+        "huawei",
+        "honor",
+        "oneplus",
+        "motorola",
+        "nokia",
+        "sony",
+        "realme",
+        "tecno",
+        "infinix",
+        "other"
+      ],
+      "optional": true
+    },
+    "events": {
+      "events": true
+    }
+  },
+  "event": {
+    "at": {
+      "time": true
+    },
+    "kind": {
+      "of_code": true
+    },
+    "code": {
+      "enum": [
+        "link.connecting",
+        "link.connected",
+        "link.offline",
+        "link.update_needed",
+        "link.revoked",
+        "link.stopped",
+        "screen.session",
+        "enrol.join",
+        "capture.start"
+      ]
+    },
+    "cause": {
+      "enum": [
+        "unreachable",
+        "certificate",
+        "unauthorized",
+        "refused",
+        "rate_limited",
+        "server_error",
+        "redirect",
+        "protocol_violation",
+        "connection_lost",
+        "no_answer",
+        "path_silent",
+        "replaced",
+        "closed_by_server",
+        "revoked",
+        "update_needed",
+        "no_screen_password",
+        "local_problem",
+        "proxy",
+        "ended",
+        "invalid_code",
+        "malformed_code",
+        "not_found",
+        "state",
+        "protocol",
+        "no_projection",
+        "other"
+      ],
+      "optional": true
+    },
+    "n": {
+      "counters": [
+        "updates",
+        "encode_max_ms",
+        "write_max_ms",
+        "skipped",
+        "window_ms"
+      ],
+      "optional": true
+    }
+  },
+  "kinds": {
+    "link.connecting": "state",
+    "link.connected": "state",
+    "link.offline": "state",
+    "link.update_needed": "state",
+    "link.revoked": "state",
+    "link.stopped": "state",
+    "screen.session": "stats",
+    "enrol.join": "error",
+    "capture.start": "error"
+  }
+}

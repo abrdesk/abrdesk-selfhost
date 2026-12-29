@@ -1,0 +1,101 @@
+# What the orchestrator may do: make a namespace per workspace, and in those only the objects of the
+# computers. The ValidatingAdmissionPolicy refuses anything else it would write. The names are for the
+# whole cluster, so one abrdesk per cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: orchestrator}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: udesk-orchestrator}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, create, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, create, patch]
+  # May bind only this role (inside its own namespaces, see the policy below)
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [udesk-desktops]
+    verbs: [bind]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: udesk-orchestrator}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: udesk-orchestrator}
+subjects: [{kind: ServiceAccount, name: orchestrator, namespace: {{ .Release.Namespace }}}]
+---
+# Granted per workspace namespace by the RoleBinding the orchestrator creates there. Exactly
+# the calls of orchestrator/kube.js (the rules of deploy/k3s/system.yaml, without exec):
+# get (read by name), create, patch (server-side apply, scale), update (a Secret is replaced
+# whole, PUT) and delete (a computer's own objects when it is removed).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: udesk-desktops}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, update, delete]
+  - apiGroups: [""]
+    resources: [services, persistentvolumeclaims]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, create, patch, delete]
+  # Never deleted by the orchestrator: a workspace's policies stay with its namespace
+  - apiGroups: [cilium.io]
+    resources: [ciliumnetworkpolicies]
+    verbs: [get, create, patch]
+  # Read only, as a list: a computer's memory use for the "memory full" notice (kube.js memory)
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods]
+    verbs: [list]
+  # Read only, as a list: a computer's pods (phase, readiness, restarts, evictions) for the
+  # computer alerts (kube.js health). Nothing else on pods.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+  # Read only: the last lines of a computer's `disk` container (its disk use) for the
+  # "disk nearly full" alert (kube.js disk)
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: udesk-orchestrator-scope}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["", apps, cilium.io, rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [namespaces, secrets, services, persistentvolumeclaims, deployments, ciliumnetworkpolicies, rolebindings]
+  matchConditions:
+    - name: orchestrator
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:orchestrator'
+  variables:
+    - name: obj
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+  validations:
+    - expression: "has(variables.obj.metadata.labels) && 'udesk.managed' in variables.obj.metadata.labels && variables.obj.metadata.labels['udesk.managed'] == 'orchestrator'"
+      message: the orchestrator writes only objects labelled udesk.managed=orchestrator
+    # An update changes only what was already the orchestrator's. Without this, the orchestrator
+    # could label any namespace (say kube-system) udesk.managed=orchestrator with a patch and then
+    # write its secrets through the RoleBinding it may create there.
+    - expression: "request.operation == 'CREATE' || (oldObject != null && has(oldObject.metadata.labels) && 'udesk.managed' in oldObject.metadata.labels && oldObject.metadata.labels['udesk.managed'] == 'orchestrator')"
+      message: the orchestrator changes only objects that were already labelled udesk.managed=orchestrator
+    - expression: "request.kind.kind == 'Namespace' || (namespaceObject != null && has(namespaceObject.metadata.labels) && 'udesk.managed' in namespaceObject.metadata.labels && namespaceObject.metadata.labels['udesk.managed'] == 'orchestrator')"
+      message: the orchestrator writes only in namespaces labelled udesk.managed=orchestrator
+    - expression: "request.kind.kind != 'RoleBinding' || (variables.obj.roleRef.kind == 'ClusterRole' && variables.obj.roleRef.name == 'udesk-desktops')"
+      message: the orchestrator binds only the udesk-desktops role
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: udesk-orchestrator-scope}
+spec:
+  policyName: udesk-orchestrator-scope
+  validationActions: [Deny]

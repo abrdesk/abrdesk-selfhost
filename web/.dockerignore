@@ -1,0 +1,8 @@
+node_modules
+test
+# A checkout's own data and secrets never go into an image
+data
+.env*
+**/*.key
+**/*.pem
+secrets

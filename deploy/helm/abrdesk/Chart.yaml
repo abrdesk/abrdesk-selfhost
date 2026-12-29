@@ -1,0 +1,10 @@
+apiVersion: v2
+name: abrdesk
+description: Cloud desktops in the browser. Self-hosted abrdesk on Kubernetes with Cilium.
+type: application
+version: 1.82.0
+# The images' version (the same one as in deploy/selfhost/compose.yml)
+appVersion: "1.82.0"
+# ValidatingAdmissionPolicy v1
+kubeVersion: ">=1.30.0-0"
+home: https://abrdesk.com

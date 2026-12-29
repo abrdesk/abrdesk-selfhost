@@ -1,0 +1,51 @@
+# The address people open, without https:// (required)
+domain: ""
+
+admin:
+  email: admin@abrdesk.local
+  # 12 characters or more. Empty: one is made and kept in the Secret (the notes after the install say how to read it)
+  password: ""
+
+# Sign-in with your organisation's identity provider in place of the one admin. The provider's
+# redirect address is https://<domain>/login/callback
+oidc:
+  enabled: false
+  issuer: ""
+  clientId: ""
+  clientSecret: ""
+  adminEmails: ""      # separated by commas
+
+# A Secret of yours in place of the one the chart makes, with the keys ORCH_TOKEN, DESKTOP_SECRET,
+# GUAC_SECRET_KEY (exactly 32 characters), SESSION_SECRET, ADMIN_PASSWORD (and OIDC_CLIENT_SECRET).
+# Needed with tools that only render the chart (Argo CD): there a made secret would be new each time.
+existingSecret: ""
+
+ingress:
+  enabled: true
+  className: ""        # empty: the cluster's default class
+  annotations:         # for example cert-manager.io/cluster-issuer: letsencrypt
+    # Traefik: https only, so nobody types the password on an open address. Other controllers ignore it
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+  # The namespace of the ingress controller (k3s: kube-system). Then only its pods reach abrdesk. Empty: every
+  # pod of the cluster does, except the computers, and can get around the sign-in limit per address. Leave it
+  # empty when the controller runs on the node's own network (hostNetwork)
+  controllerNamespace: ""
+  tlsSecretName: ""    # the certificate; empty: the ingress controller's own
+
+images:
+  registry: ghcr.io/abrdesk
+  tag: ""              # empty: the chart's appVersion
+  guacd: guacamole/guacd:1.6.0@sha256:d184a99ff00ee2cf088134f78fcd50b805b645e89d0e7b5f50f16eb6c200a8d3
+  nginx: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+
+gateway:
+  storage: 10Gi        # the records
+  storageClass: ""     # empty: the cluster's default, which the computers' disks always use
+  sessionHours: 12
+  extraEnv: []
+
+# Where the Kubernetes API answers behind its Service
+apiServerPorts: [443, 6443]
+
+# The computers' time zone
+timezone: UTC

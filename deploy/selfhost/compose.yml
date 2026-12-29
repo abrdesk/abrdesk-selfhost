@@ -1,0 +1,237 @@
+# abrdesk on one Linux machine with Docker. This file is all you need: no clone, no build.
+#   docker compose up -d
+# The images are downloaded, and the secrets and the admin password are made at the first start
+# (`docker compose logs setup`). The settings, all optional, are in .env.example; the guide is README.md.
+#
+# This one brings its own web server with HTTPS (Caddy). The same with another one in front:
+#   compose.traefik.yml       brings Traefik in its place
+#   compose.nginx.yml         brings Nginx, with your own certificate
+#   compose.own-proxy.yml     your web server on this machine: abrdesk listens on 127.0.0.1:3000
+#   compose.docker-proxy.yml  your web server in Docker (Traefik by labels, Nginx Proxy Manager, ...)
+# Take one of the five. They are made from this file by tools/selfhost-variants.js.
+#
+# Self-host: local sign-in (AUTH_MODE=local), the panel (PANEL=on) and no billing (BILLING=off).
+# The gateway refuses to start without one of its sign-in modes (web/auth.js).
+#
+# Only the web server publishes ports. The orchestrator is the only container with the Docker
+# socket (docs/SPEC.md 8.3). Hosted-only parts (USSO, accounting, payments) are not here.
+name: abrdesk
+
+# The gateway and the orchestrator read what `setup` made. BUN_OPTIONS, so that a script run with
+# `docker compose exec gateway bun ...` has it too
+x-secrets: &secrets
+  type: volume
+  source: secrets
+  target: /run/abrdesk
+  read_only: true
+
+# No capability, no new rights through sudo or a setuid file, nothing written outside the volumes
+x-least: &least
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+
+services:
+  caddy:
+    image: caddy:2.8.4-alpine
+    <<: *least
+    cap_add: [NET_BIND_SERVICE]
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "80:80"
+      - "443:443"
+    command: ["sh", "-c", "printenv CADDYFILE | caddy run --config - --adapter caddyfile"]
+    environment:
+      CADDYFILE: |
+        ${ABRDESK_DOMAIN:-localhost} {
+          encode zstd gzip
+          # Added to what the gateway sends (with two policies the browser applies both)
+          header {
+            defer
+            X-Content-Type-Options nosniff
+            Referrer-Policy same-origin
+            +Content-Security-Policy "frame-ancestors 'self'"
+          }
+          # Only for a real domain: on localhost it would force HTTPS on every other local site too
+          @domain not host localhost *.localhost 127.0.0.1
+          header @domain Strict-Transport-Security "max-age=31536000"
+          reverse_proxy gateway:3000 {
+            # A client's own X-Forwarded-For is replaced by the address Caddy sees (remote_host).
+            # The gateway trusts exactly this one hop (web/server.js, trust proxy = 1 with local
+            # sign-in), so a forged header cannot pick another address for the login limit.
+            header_up X-Forwarded-For {remote_host}
+          }
+          # Nothing sits in front of Caddy, so the address it sees is the client's own.
+        }
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - gateway
+    networks:
+      - edge
+
+  # Runs once at each start and stops: secrets and the admin (web/bin/selfhost-setup.js)
+  setup:
+    image: ${ABRDESK_REGISTRY:-ghcr.io/abrdesk}/abrdesk-web:${ABRDESK_VERSION:-1.82.0}
+    command: ["bun", "bin/selfhost-setup.js", "/run/abrdesk"]
+    user: "0:0"
+    <<: *least
+    # Its files belong to the gateway's user and only that user reads them
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    network_mode: none
+    environment:
+      - ABRDESK_DOMAIN=${ABRDESK_DOMAIN:-localhost}
+      - AUTH_MODE=${AUTH_MODE:-local}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH:-}
+      - ORCH_TOKEN=${ORCH_TOKEN:-}
+      - DESKTOP_SECRET=${DESKTOP_SECRET:-}
+      - GUAC_SECRET_KEY=${GUAC_SECRET_KEY:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+    volumes:
+      - secrets:/run/abrdesk
+
+  gateway:
+    image: ${ABRDESK_REGISTRY:-ghcr.io/abrdesk}/abrdesk-web:${ABRDESK_VERSION:-1.82.0}
+    restart: unless-stopped
+    mem_limit: 512m
+    user: "1000:1000"
+    <<: *least
+    tmpfs:
+      - /tmp
+    environment:
+      - ABRDESK_VERSION=${ABRDESK_VERSION:-1.82.0}
+      - APP_URL=https://${ABRDESK_DOMAIN:-localhost}
+      - UDESK_DB=/app/data/udesk.db
+      - ORCH_URL=http://orchestrator:4000
+      - ORCH_BACKEND=docker
+      - GUACD_HOST=abrdesk-guacd
+      - BUN_OPTIONS=--env-file=/run/abrdesk/env
+      # Sign-in: one admin, from `setup` (web/local-auth.js), or with AUTH_MODE=oidc your
+      # organisation's identity provider (README.md). No USSO here.
+      - AUTH_MODE=${AUTH_MODE:-local}
+      - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - OIDC_ADMIN_EMAILS=${OIDC_ADMIN_EMAILS:-}
+      - OIDC_REVOKE_TOKEN=${OIDC_REVOKE_TOKEN:-}
+      - SESSION_HOURS=${SESSION_HOURS:-12}
+      # The simple panel at /panel, and no billing, wallet or accounting (web/selfhost.js)
+      - PANEL=on
+      - BILLING=off
+    volumes:
+      - gateway-data:/app/data
+      - *secrets
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+        restart: true
+    networks:
+      - edge
+      - internal
+
+  orchestrator:
+    image: ${ABRDESK_REGISTRY:-ghcr.io/abrdesk}/abrdesk-orchestrator:${ABRDESK_VERSION:-1.82.0}
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      - ORCH_BACKEND=docker
+      - BUN_OPTIONS=--env-file=/run/abrdesk/env
+      # Desktop data as the host sees it (bind source), and as this container sees it
+      - HOST_DATA_ROOT=${DESKTOPS_HOST_DIR:-/var/lib/abrdesk/desktops}
+      - DATA_ROOT=/data/desktops
+      - PLASMA_IMAGE=${ABRDESK_REGISTRY:-ghcr.io/abrdesk}/abrdesk-plasma:${ABRDESK_VERSION:-1.82.0}
+      # The user in that image (desktop/plasma/Dockerfile; checked by web/test/selfhost-compose.test.js).
+      # A computer made by an older version keeps its own image and user until it is turned on again
+      - PLASMA_USER=abrdesk
+      - DESKTOP_TZ=${ABRDESK_TZ:-UTC}
+      - GUACD_CONTAINER=abrdesk-guacd
+      - FIREWALL_DIR=/run/firewall
+    volumes:
+      - /run/abrdesk:/run/firewall
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DESKTOPS_HOST_DIR:-/var/lib/abrdesk/desktops}:/data/desktops
+      - *secrets
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+        restart: true
+      desktop-image:
+        condition: service_completed_successfully
+      firewall:
+        condition: service_healthy
+    networks:
+      - internal
+
+  # Keeps the computers away from this server, its network and the cloud's metadata address
+  # (firewall/firewall.sh). It writes one nftables table of its own on the host. No computer
+  # starts before the rules are on, also after a reboot (orchestrator/templates.js FIREWALL_MARK).
+  firewall:
+    image: ${ABRDESK_REGISTRY:-ghcr.io/abrdesk}/abrdesk-firewall:${ABRDESK_VERSION:-1.82.0}
+    <<: *least
+    cap_add: [NET_ADMIN]
+    network_mode: host
+    restart: unless-stopped
+    mem_limit: 64m
+    environment:
+      - ALLOW_LAN=${ABRDESK_ALLOW_LAN:-off}
+    volumes:
+      - /run/abrdesk:/run/firewall
+
+  # guacd asks nobody for a password, and it joins the network of every computer. So it listens
+  # only on its address of `internal`, where no computer is. The name guacd-internal exists only
+  # there; the address may be another one after a restart, so it is asked for at each start.
+  guacd:
+    image: guacamole/guacd:1.6.0@sha256:d184a99ff00ee2cf088134f78fcd50b805b645e89d0e7b5f50f16eb6c200a8d3
+    container_name: abrdesk-guacd
+    <<: *least
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    mem_limit: 512m
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ip=$$(getent hosts guacd-internal | cut -d' ' -f1)
+        [ -n "$$ip" ] || { echo "guacd: no address on the internal network" >&2; exit 1; }
+        exec /opt/guacamole/sbin/guacd -f -b "$$ip" -l 4822 -L info
+    environment:
+      - HOME=/tmp
+    # It answers for its `internal` address on that network only, and passes nothing on: else a program in
+    # a computer could ask for that address on the computer's own network, and connect (review 2026-12-27)
+    sysctls:
+      net.ipv4.conf.all.arp_ignore: 1
+      net.ipv4.ip_forward: 0
+    # The image's own check knocks on 127.0.0.1, where guacd does not listen
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z guacd-internal 4822"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+    networks:
+      internal:
+        aliases: [guacd-internal]
+
+  # Only here so that `up` downloads the desktop image (KDE Plasma, desktop/plasma; the slow part
+  # of the first start). It stops at once: the orchestrator starts the computers from the image.
+  desktop-image:
+    entrypoint: ["true"]
+    network_mode: none
+    image: ${ABRDESK_REGISTRY:-ghcr.io/abrdesk}/abrdesk-plasma:${ABRDESK_VERSION:-1.82.0}
+
+volumes:
+  caddy-data:
+  caddy-config:
+  gateway-data:
+  # What `setup` made. Losing it means a new admin password, and new passwords inside the computers
+  secrets:
+
+networks:
+  # Outside: only the reverse proxy and the gateway
+  edge:
+  # Inside: the gateway, the orchestrator and guacd. Desktops get their own networks.
+  internal:

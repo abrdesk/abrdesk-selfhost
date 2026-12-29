@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orchestrator, labels: {app: orchestrator}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}      # it keeps one request at a time per computer in memory
+  selector: {matchLabels: {app: orchestrator}}
+  template:
+    metadata:
+      labels: {app: orchestrator}
+      annotations: {abrdesk/settings: {{ include "abrdesk.settings" . }}}
+    spec:
+      serviceAccountName: orchestrator
+      # A 2-hour token in place of the automatic one, which lives a year
+      automountServiceAccountToken: false
+      {{- include "abrdesk.pod" 1000 | nindent 6 }}
+      containers:
+        - name: orchestrator
+          image: {{ include "abrdesk.image" (dict "root" . "name" "orchestrator") }}
+          {{- include "abrdesk.least" . | nindent 10 }}
+          ports: [{containerPort: 4000}]
+          readinessProbe: {tcpSocket: {port: 4000}, periodSeconds: 5}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}
+          env:
+            - {name: ORCH_BACKEND, value: k8s}
+            - {name: SYSTEM_NAMESPACE, value: {{ .Release.Namespace }}}
+            - {name: KUBE_API, value: "https://kubernetes.default.svc"}
+            - {name: KUBE_TOKEN_FILE, value: /var/run/secrets/kubernetes.io/serviceaccount/token}
+            - {name: KUBE_CA_FILE, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt}
+            - {name: ORCH_TOKEN, valueFrom: {secretKeyRef: {name: {{ include "abrdesk.secret" . }}, key: ORCH_TOKEN}}}
+            - {name: DESKTOP_SECRET, valueFrom: {secretKeyRef: {name: {{ include "abrdesk.secret" . }}, key: DESKTOP_SECRET}}}
+            - {name: PLASMA_IMAGE, value: {{ include "abrdesk.image" (dict "root" . "name" "plasma") | quote }}}
+            - {name: PLASMA_USER, value: abrdesk}
+            - {name: AGENT_IMAGE, value: {{ include "abrdesk.image" (dict "root" . "name" "agent") | quote }}}
+            - {name: DESKTOP_TZ, value: {{ .Values.timezone | quote }}}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: kube-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - name: kube-api-access
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 7200}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: orchestrator}
+spec:
+  selector: {app: orchestrator}
+  ports: [{port: 4000}]
+---
+# In: the gateway. Out: the cluster's DNS and API
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: orchestrator}
+spec:
+  endpointSelector: {matchLabels: {app: orchestrator}}
+  ingress:
+    - fromEndpoints: [{matchLabels: {app: gateway}}]
+      toPorts: [{ports: [{port: "4000", protocol: TCP}]}]
+  egress:
+    {{- include "abrdesk.dns" . | nindent 4 }}
+    # Only these ports: on a one-node cluster this entity is the whole node
+    - toEntities: [kube-apiserver]
+      toPorts: [{ports: [{{- range $i, $p := .Values.apiServerPorts }}{{ if $i }}, {{ end }}{port: {{ $p | quote }}, protocol: TCP}{{- end }}]}]

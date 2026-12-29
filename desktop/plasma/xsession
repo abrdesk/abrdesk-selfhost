@@ -1,0 +1,45 @@
+#!/bin/bash
+export XDG_RUNTIME_DIR=/tmp/runtime-abrdesk
+# UTF-8 session (without it apps run in the "C" locale and warn about it)
+export LANG=en_US.UTF-8
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+# Session D-Bus (no systemd in the container)
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
+    eval "$(dbus-launch --sh-syntax)"
+fi
+
+# Audio: PipeWire + xrdp module gives RDP speaker (xrdp-sink) and mic (xrdp-source).
+# Ubuntu 24.04 ships only pipewire-module-xrdp (no pulseaudio-module-xrdp).
+pipewire &
+sleep 0.5
+wireplumber &
+pipewire-pulse &
+sleep 1
+/usr/libexec/pipewire-module-xrdp/load_pw_modules.sh &
+
+# xrdp-chansrv (audio, clipboard, drive) is started by xrdp-sesman itself.
+# A second copy here replaces its sockets and silently breaks audio.
+
+# Keyboard layout: US + Persian; Right Alt held = Persian group (driven by the web client)
+setxkbmap -layout us,ir -option grp:switch &
+
+# Pasted files/images from the web client -> X clipboard (see udesk-clipd)
+udesk-clipd &
+
+# Clipboard stays usable after the RDP client disconnects (see udesk-clipguard)
+udesk-clipguard &
+
+# VNC on port 5900: the same session for a VNC client inside the computer only (-localhost; no VNC
+# gateway runs now). Restarted if it ever exits. Exists while this RDP session exists.
+(while true; do x11vnc -display "$DISPLAY" -localhost -rfbport 5900 -rfbauth "$HOME/.vnc/passwd" -shared -forever \
+    -noxdamage -xrandr -quiet -o /tmp/x11vnc.log; sleep 2; done) &
+
+# Session setup
+export XDG_CURRENT_DESKTOP=KDE
+export KDE_FULL_SESSION=true
+export KDE_SESSION_VERSION=6
+
+# Start KDE Plasma
+exec startplasma-x11

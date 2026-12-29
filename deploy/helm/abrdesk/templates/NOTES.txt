@@ -1,0 +1,12 @@
+abrdesk: https://{{ .Values.domain }}
+{{- if not .Values.oidc.enabled }}
+E-mail:   {{ .Values.admin.email }}
+Password: kubectl -n {{ .Release.Namespace }} get secret {{ include "abrdesk.secret" . }} -o jsonpath='{.data.ADMIN_PASSWORD}' | base64 -d; echo
+{{- end }}
+{{- if not .Values.ingress.controllerNamespace }}
+
+Set ingress.controllerNamespace to your ingress controller's namespace: without it every pod of the cluster can
+get around the sign-in limit (README.md, "The ingress controller").
+{{- end }}
+
+The first computer takes a few minutes: its image (about 5.5 GB on the disk) is downloaded then.

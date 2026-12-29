@@ -1,0 +1,51 @@
+#!/bin/bash
+# Puts files that the web client pasted onto the desktop's X clipboard.
+# The RDP clipboard is text-only, so the web gateway drops the files into
+# ~/Downloads and lists their names in ~/Downloads/.udesk-clip/request. This loop
+# (run from xsession, inside the X session) turns the request into a clipboard
+# selection and deletes the request file; the gateway waits for that deletion
+# before the client presses Ctrl+V.
+#   one image  -> image/<type>        (Chrome, Kolourpaint, Dolphin)
+#   otherwise  -> text/uri-list       (Dolphin; paste copies the files)
+DIR="${UDESK_CLIP_DIR:-$HOME/Downloads/.udesk-clip}"
+BASE="$(dirname "$DIR")"
+mkdir -p "$DIR"
+
+urlencode() {  # byte-wise percent-encoding, safe for UTF-8 names
+    local LC_ALL=C s="$1" i c
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_/-]) printf '%s' "$c" ;;
+            *) printf '%%%02X' "'$c" ;;
+        esac
+    done
+}
+
+while sleep 0.2; do
+    req="$DIR/request"
+    [ -s "$req" ] || continue
+    names=()
+    while IFS= read -r line; do
+        name="${line##*/}"                      # a plain name inside $BASE, never a path
+        [ -n "$name" ] && [ "$name" != . ] && [ "$name" != .. ] && [ -f "$BASE/$name" ] && names+=("$name")
+    done < "$req"
+    if [ "${#names[@]}" -eq 1 ]; then
+        case "${names[0],,}" in
+            *.png)          mime=image/png ;;
+            *.jpg|*.jpeg)   mime=image/jpeg ;;
+            *.gif)          mime=image/gif ;;
+            *.webp)         mime=image/webp ;;
+            *.bmp)          mime=image/bmp ;;
+            *)              mime= ;;
+        esac
+    fi
+    if [ -n "$mime" ]; then
+        xclip -selection clipboard -t "$mime" -i "$BASE/${names[0]}"
+    elif [ "${#names[@]}" -gt 0 ]; then
+        for n in "${names[@]}"; do printf 'file://%s\r\n' "$(urlencode "$BASE/$n")"; done \
+            | xclip -selection clipboard -t text/uri-list -i
+    fi
+    mime=
+    rm -f "$req"
+done

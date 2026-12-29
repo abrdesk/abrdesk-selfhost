@@ -1,0 +1,25 @@
+# Persistent desktop state: Chrome profiles, downloads, workspaces
+data/
+node_modules/
+.cursor/
+.env
+.env.*
+*.log
+*.pma
+Crash Reports/
+Singleton*
+!.env.example
+
+# Dashboard app build output (dashboard/ -> web/app)
+web/app/
+
+# Private keys on this server only (the gateway's USSO agent key: deploy/usso-agent/README.md)
+secrets/
+
+# Secret keys never live in the project (kept in ~/.config/udesk)
+*-key.txt
+*.key
+graphify-out/
+tools/design-audit/shots/
+tools/design-audit/node_modules/
+branding/hero/frames/

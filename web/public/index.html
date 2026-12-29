@@ -1,0 +1,3044 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>abrdesk</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <meta name="theme-color" content="#0B0F19">
+    <script>
+        // Errors on this page to the gateway (POST /api/client-error) and on to GlitchTip
+        // (web/errors.js). At most 5 per load; the remote-desktop library's own harmless
+        // "module is not defined" (its last line, for Node; Safari says "Can't find variable:
+        // module") is skipped. The screen viewer's
+        // errors (its screen-*.js files, or reportScreenError) are tagged screen/1: the gateway
+        // sends those to project abrdesk-connect.
+        (function () {
+            let sent = 0;
+            function report(e, source) {
+                const err = e instanceof Error ? e : new Error(String(e && e.message || e));
+                if (sent >= 5 || /module is not defined|find variable: module\b/.test(err.message)) return;
+                sent += 1;
+                try {
+                    fetch('/api/client-error', { method: 'POST', keepalive: true, headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ source: source, type: err.name, message: err.message, stack: err.stack || '', page: location.pathname }) }).catch(function () {});
+                } catch (x) { /* never break the page */ }
+            }
+            window.reportScreenError = function (e) { report(e, 'screen/1'); };
+            window.addEventListener('error', function (ev) {
+                const fromViewer = /\/screen-[^/]*\.js(\?|$)/.test(ev.filename || '');
+                report(ev.error || ev.message, fromViewer ? 'screen/1' : 'screen');
+            });
+            window.addEventListener('unhandledrejection', function (ev) { report(ev.reason, 'screen'); });
+        })();
+    </script>
+    <script src="/guacamole-common.min.js"></script>
+    <script src="/fa-keymap.js"></script>
+    <script src="/view-fit.js"></script>
+    <script src="/home-connect.js"></script>
+    <script src="/special-keys.js"></script>
+    <script src="/tunnel-guard.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+        body, html { width: 100%; height: 100%; overflow: hidden; background: #0B0F19; font-family: -apple-system, 'Vazirmatn', sans-serif; }
+        /* The browser never zooms or scrolls the desktop itself: pinch zoom is ours (see applyView) */
+        #display { width: 100vw; height: 100vh; position: relative; overflow: hidden; touch-action: none; }
+        /* Each connection's display sits at the pan offset (applyView sets its transform) */
+        #display > div { position: absolute !important; top: 0; left: 0; transform-origin: 0 0; }
+        #display div { z-index: 1 !important; }
+        #display canvas { z-index: 2 !important; }
+        /* Reconnect: keep the last frame visible, dimmed; the new display waits hidden */
+        #display > .pending { position: absolute !important; top: 0; left: 0; visibility: hidden; }
+        #display.reconnecting > :not(.pending) { filter: grayscale(0.6) brightness(0.7); transition: filter 0.3s; }
+
+        @font-face { font-family: 'Vazirmatn'; src: url('/fonts/Vazirmatn-Regular.ttf') format('truetype'); font-weight: 400; font-display: swap; }
+        @font-face { font-family: 'Vazirmatn'; src: url('/fonts/Vazirmatn-Medium.ttf') format('truetype'); font-weight: 500; font-display: swap; }
+        @font-face { font-family: 'Vazirmatn'; src: url('/fonts/Vazirmatn-Bold.ttf') format('truetype'); font-weight: 700; font-display: swap; }
+
+        /* ---- Control panel ---------------------------------------------------- */
+        :root {
+            --panel-bg: rgba(13, 17, 30, 0.96);
+            --surface: rgba(255, 255, 255, 0.045);
+            --surface-hover: rgba(255, 255, 255, 0.08);
+            --line: rgba(148, 163, 184, 0.16);
+            --text: #e5e7eb;
+            --muted: #94a3b8;
+            --accent: #6366f1;          /* brand indigo (#4F46E5 family) */
+            --accent-text: #a5b4fc;
+            --ok: #22c55e; --warn: #f59e0b; --bad: #ef4444;
+        }
+        .touch-only { display: none !important; }
+        html.touch .touch-only { display: revert !important; }
+        html.touch .not-touch { display: none !important; }
+        /* The open panel shows every state itself (status pill, rows), so toasts would only cover it */
+        body.panel-open #toast { display: none; }
+
+        #menu-trigger {
+            position: fixed; top: 50%; left: 0; transform: translateY(-50%);
+            width: 12px; height: 64px; padding: 0; border: 1px solid var(--line); border-left: none;
+            border-radius: 0 10px 10px 0; background: rgba(15, 23, 42, 0.7); backdrop-filter: blur(6px);
+            cursor: pointer; z-index: 2000; transition: width 0.15s ease, background 0.15s ease;
+        }
+        #menu-trigger::after {
+            content: ''; position: absolute; top: 50%; left: 50%; width: 3px; height: 22px;
+            transform: translate(-50%, -50%); border-radius: 2px; background: var(--accent-text); opacity: 0.8;
+        }
+        #menu-trigger:hover, #menu-trigger:focus-visible { width: 20px; background: var(--accent); outline: none; }
+        /* Open: the tab rides on the panel's edge, so the same tab closes it */
+        #menu-trigger { transition: width 0.15s ease, background 0.15s ease, left 0.25s cubic-bezier(0.4, 0, 0.2, 1); }
+        body.panel-open #menu-trigger { left: min(330px, 88vw); z-index: 2002; width: 20px; background: var(--accent); }
+
+        #sidebar {
+            position: fixed; top: 0; left: 0; width: min(330px, 88vw); height: 100%;
+            transform: translateX(-105%); transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+            background: var(--panel-bg); backdrop-filter: blur(14px);
+            border-right: 1px solid var(--line); box-shadow: 8px 0 32px rgba(0, 0, 0, 0.55);
+            z-index: 2001; color: var(--text); display: flex; flex-direction: column;
+            font-family: 'Vazirmatn', -apple-system, sans-serif; font-size: 13px; line-height: 1.6;
+        }
+        #sidebar.open { transform: none; }
+        .sb-head { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--line); }
+        .sb-mark { width: 36px; height: 36px; border-radius: 9px; flex: none; }
+        .sb-title { flex: 1; min-width: 0; display: grid; gap: 4px; justify-items: start; }
+        .sb-title b { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+        #sb-computer-name:not(:empty)::before { content: ' · '; }
+        /* Big buttons for what is used most (owner 2026-11-03) */
+        .sb-quick { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; padding: 12px; border-bottom: 1px solid var(--line); }
+        .q { min-height: 60px; border-radius: 12px; border: 1px solid transparent; background: var(--surface); color: var(--muted);
+            display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font: inherit; font-size: 12px; cursor: pointer; }
+        .q svg { width: 22px; height: 22px; fill: none; stroke: var(--text); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+        html.touch .q.touch-only { display: flex !important; }    /* the page-wide touch rule would undo the layout */
+        .q:hover, .q:focus-visible { background: var(--surface-hover); outline: none; border-color: rgba(165, 180, 252, 0.4); }
+        .q[aria-pressed="true"] { background: var(--accent); color: #fff; }
+        .q[aria-pressed="true"] svg { stroke: #fff; }
+        .q[hidden] { display: none; }
+        .sb-mode-hint { margin: 0; padding: 8px 16px 0; }
+        /* Folding parts, one open at a time (details name="sb-acc") */
+        .acc { border: 1px solid var(--line); border-radius: 12px; margin-top: 8px; background: rgba(255, 255, 255, 0.015); }
+        .acc[hidden] { display: none; }
+        .acc > summary { list-style: none; display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 0 14px; cursor: pointer; font-weight: 600; font-size: 14px; }
+        .acc > summary::-webkit-details-marker { display: none; }
+        .acc > summary small { margin-inline-start: auto; font-weight: 400; font-size: 12px; color: var(--muted); }
+        .acc > summary::after { content: '›'; color: var(--muted); font-size: 18px; transition: transform 0.15s; }
+        .acc > summary:not(:has(small))::after { margin-inline-start: auto; }
+        .acc[open] > summary::after { transform: rotate(90deg); }
+        [dir="rtl"] .acc > summary::after { transform: scaleX(-1); }
+        [dir="rtl"] .acc[open] > summary::after { transform: rotate(-90deg) scaleX(-1); }
+        .acc > summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; border-radius: 12px; }
+        .acc > .in { padding: 0 14px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+        .acc .btn-grid { margin-top: 0; }
+        .acc .hint { margin-top: 0; }
+        /* A part with nothing to show is not shown */
+        #acc-share:not(:has(section:not([hidden]))), #acc-tools:not(:has(section:not([hidden]))) { display: none; }
+        #sidebar .btn, #sidebar .select { min-height: 44px; }
+        .sub-h { font-size: 12px; font-weight: 500; color: var(--muted); margin: 6px 0 0; display: flex; align-items: baseline; gap: 6px; }
+        .sub-h small { font-weight: 400; opacity: 0.8; }
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+        .chip { min-height: 44px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
+        .chip[aria-checked="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+        .chip:disabled { opacity: 0.5; cursor: default; }
+        #res-more { display: grid; gap: 8px; }
+        #res-more[hidden] { display: none; }
+        .sb-help-list { padding-inline-start: 18px; display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+        .sb-link { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 48px; padding: 0 14px; border-radius: 12px;
+            background: var(--surface); color: var(--text); text-decoration: none; font-size: 14px; }
+        .sb-link small { color: var(--muted); font-size: 12px; }
+        .sb-link .go::after { content: '←'; }
+        [dir="ltr"] .sb-link .go::after { content: '→'; }
+        .sb-link:hover, .sb-link:focus-visible { background: var(--surface-hover); outline: none; }
+        .sb-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; letter-spacing: 0.01em; }
+        .sb-brand img { width: 26px; height: 26px; border-radius: 7px; background: #fff; padding: 2px; object-fit: contain; }
+        .status-pill { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px;
+            border-radius: 999px; background: var(--surface); border: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+        .status-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
+        .status-pill[data-state="connected"] .dot { background: var(--ok); }
+        .status-pill[data-state="reconnecting"] .dot { background: var(--bad); animation: pulse 1s infinite; }
+        .status-pill[data-state="waking"] .dot { background: var(--accent-text); animation: pulse 1s infinite; }
+        @keyframes pulse { 50% { opacity: 0.3; } }
+        .icon-btn { width: 44px; height: 44px; border-radius: 8px; border: none; background: transparent; color: var(--muted);
+            font-size: 20px; line-height: 1; cursor: pointer; }
+        .icon-btn:hover, .icon-btn:focus-visible { background: var(--surface-hover); color: var(--text); outline: none; }
+
+        .sb-body { flex: 1; overflow-y: auto; padding: 6px 16px 16px; }
+        .sb-section { padding: 14px 0; border-bottom: 1px solid var(--line); }
+        .sb-section:last-of-type { border-bottom: none; }
+        .sb-section h3 { font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 10px; display: flex; align-items: baseline; gap: 6px; }
+        .sb-section h3 small { font-weight: 400; opacity: 0.7; }
+
+        .stat-row { display: flex; justify-content: space-between; align-items: center; padding: 3px 0; }
+        .stat-row span { color: var(--muted); }
+        .stat-row b { font-weight: 500; font-variant-numeric: tabular-nums; }
+        .stat-row[hidden] { display: none; }
+        .stat-row.sub { font-size: 12px; padding-inline-start: 12px; }
+        .stat-row.sub b { font-weight: 400; color: var(--muted); }
+        .q-good { color: var(--ok); } .q-mid { color: var(--warn); } .q-bad { color: var(--bad); }
+
+        .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+        .btn { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 9px 10px; min-height: 40px;
+            border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--text);
+            font: inherit; font-weight: 500; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+        .btn:hover, .btn:focus-visible { background: var(--surface-hover); border-color: rgba(165, 180, 252, 0.4); outline: none; }
+        .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+        .btn.primary:hover { filter: brightness(1.1); }
+        .btn.wide { width: 100%; }
+        .btn[hidden] { display: none; }
+        a.btn { text-decoration: none; box-sizing: border-box; }
+        .btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent-text); }
+
+        .toggle-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; min-height: 48px; cursor: pointer; }
+        .toggle-row .row-title, .toggle-row .row-sub { display: block; }
+        .toggle-row .row-text { flex: 1; min-width: 0; }
+        .row-title { font-weight: 500; }
+        .row-sub { font-size: 12px; color: var(--muted); }
+        .switch { position: relative; flex: none; width: 44px; height: 26px; border-radius: 999px; border: none; cursor: pointer;
+            background: rgba(148, 163, 184, 0.3); transition: background 0.2s; }
+        .switch::after { content: ''; position: absolute; top: 3px; right: 3px; width: 18px; height: 18px; border-radius: 50%;
+            background: #fff; transition: transform 0.2s; }
+        .switch[aria-checked="true"] { background: var(--accent); }
+        .switch[aria-checked="true"]::after { transform: translateX(-18px); }
+        .switch:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+
+        .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+        .clip-text { width: 100%; min-height: 72px; max-height: 180px; resize: vertical; padding: 8px 10px; border-radius: 10px;
+            border: 1px solid var(--line); background: var(--surface); color: var(--text); font-family: inherit; font-size: 13px; line-height: 1.5; unicode-bidi: plaintext; }
+        .clip-text:focus { outline: 2px solid #6366f1; outline-offset: 1px; }
+        .file-list { list-style: none; margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+        .file-list li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; }
+        .file-list li:hover { background: var(--surface); }
+        .file-list .f-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+        .file-list .f-size { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; direction: ltr; }
+        .file-list a { color: var(--accent-text); text-decoration: none; font-size: 16px; padding: 0 4px; border-radius: 6px; }
+        .file-list a:hover, .file-list a:focus-visible { background: var(--surface-hover); outline: none; }
+        .file-empty { color: var(--muted); font-size: 12px; padding: 8px 0; }
+
+        /* 16px: smaller text makes iOS zoom the page when the field gets focus */
+        .select { width: 100%; min-height: 40px; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line);
+            background: var(--surface); color: var(--text); font: inherit; font-size: 16px; cursor: pointer; }
+        .select:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+        .select option { background: #0f172a; color: var(--text); }
+        .res-custom { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+        .res-custom[hidden] { display: none; }
+        .res-custom input { flex: 1; min-width: 0; cursor: text; text-align: center; }
+        .res-custom span { color: var(--muted); }
+        .field-label { display: block; font-weight: 500; margin: 12px 0 6px; }
+
+        .segmented { display: grid; grid-template-columns: 1fr 1fr; padding: 3px; gap: 3px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
+        .segmented button { padding: 7px; border: none; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+        .segmented button[aria-checked="true"] { background: var(--accent); color: #fff; font-weight: 500; }
+
+        .sb-help summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 12px 0 4px; list-style: none; }
+        .sb-help summary::before { content: '? '; }
+        .sb-help ul { list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #cbd5e1; padding-top: 4px; }
+        kbd { font-family: inherit; font-size: 11px; padding: 0 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--surface); direction: ltr; display: inline-block; }
+        .sb-foot { padding: 10px 12px; border-top: 1px solid var(--line); display: grid; gap: 6px; }
+        .sb-foot[hidden] { display: none; }
+
+        /* Hidden inputs */
+        #hidden-keyboard-input { position: absolute; left: -9999px; top: -9999px; opacity: 0; pointer-events: none; }
+
+        /* Floating buttons on touch devices */
+        .mobile-fab { position: fixed; bottom: 18px; right: 18px; z-index: 1500; gap: 10px; }
+        html.touch .mobile-fab { display: flex !important; }
+        .fab-btn { width: 48px; height: 48px; border-radius: 50%; border: 1px solid var(--line); color: #fff;
+            background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(8px); font-size: 20px; cursor: pointer;
+            display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5); }
+        .fab-btn:active { transform: scale(0.94); }
+        .fab-btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); }
+
+        /* Special keys above the phone keyboard (special-keys.js, setupSpecialKeys) */
+        #xkeys { position: fixed; left: 0; right: 0; top: 0; z-index: 1550; display: none; flex-direction: column;
+            gap: 4px; padding: 4px; background: rgba(15, 23, 42, 0.97); border-top: 1px solid var(--line);
+            direction: ltr; touch-action: none; }
+        #xkeys.show { display: flex; }
+        /* Two fixed rows, columns lined up (skLayout): nothing to scroll, nothing cut */
+        #xkeys .xk-row { display: grid; grid-template-columns: repeat(var(--xk-cols, 9), minmax(0, 1fr)); gap: 4px; }
+        #xkeys button { min-width: 0; height: 38px; padding: 0 1px; border-radius: 8px; overflow: hidden;
+            border: 1px solid var(--line); background: #1e293b; color: #f8fafc; cursor: pointer;
+            font: 600 12px/1.1 -apple-system, 'Vazirmatn', sans-serif; white-space: nowrap; }
+        #xkeys button.xk-combo { font-size: 10px; line-height: 1.05; white-space: normal; }
+        #xkeys button.xk-arrow { font-size: 16px; }
+        #xkeys button.on, #xkeys button[data-state="once"] { background: var(--accent); border-color: var(--accent); }
+        #xkeys button[data-state="locked"], #xkeys button[data-state="held"] { background: #f8fafc; color: #0f172a; }
+        #xkeys button:active { filter: brightness(1.35); }
+
+        /* Memory nearly full (checkMemory): stays until closed, comes back if still full */
+        #mem-banner { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 1650;
+            display: none; align-items: flex-start; gap: 10px; width: max-content; max-width: calc(100vw - 32px);
+            padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(245, 158, 11, 0.6);
+            background: rgba(69, 26, 3, 0.95); color: #fef3c7; font: 13px/1.6 'Vazirmatn', -apple-system, sans-serif;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); }
+        #mem-banner.show { display: flex; }
+        #mem-banner a { color: #fde68a; font-weight: 700; white-space: nowrap; }
+        #mem-banner button { flex: none; border: none; background: none; color: inherit; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 2px; }
+
+        /* Files window: full screen on a phone, a large window on a computer */
+        #files-dialog { border: none; padding: 0; background: transparent; color: var(--text); max-width: none; max-height: none;
+            width: min(920px, 100vw - 32px); height: min(760px, 100dvh - 32px); margin: auto; font: 14px/1.5 'Vazirmatn', -apple-system, sans-serif; }
+        #files-dialog::backdrop { background: rgba(2, 6, 23, 0.7); }
+        html.touch #files-dialog { width: 100vw; height: 100dvh; }
+        .fd-box { height: 100%; display: flex; flex-direction: column; background: #0f172a; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+        html.touch .fd-box { border-radius: 0; border: none; }
+        .fd-head { display: flex; align-items: center; gap: 12px; padding: 12px 12px 12px 20px; border-bottom: 1px solid var(--line); }
+        .fd-title { flex: 1; min-width: 0; } .fd-title h2 { font-size: 18px; font-weight: 700; } .fd-title span { font-size: 12px; color: var(--muted); }
+        .fd-tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 20px 0; }
+        .fd-tools .btn { min-height: 44px; flex: none; }
+        .fd-tools .select { flex: 1; min-width: 160px; min-height: 44px; }
+        .fd-progress { display: grid; gap: 4px; padding: 10px 20px 0; } .fd-progress[hidden] { display: none; }
+        .fd-bar { height: 6px; border-radius: 3px; background: var(--surface); overflow: hidden; }
+        .fd-bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
+        .fd-progress small { color: var(--muted); font-size: 12px; }
+        .fd-drop { margin: 10px 20px 0; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; text-align: center; color: var(--muted); font-size: 12px; }
+        #files-dialog.dragging .fd-drop { border-color: var(--accent); color: var(--accent-text); background: rgba(99, 102, 241, 0.08); }
+        .fd-list { list-style: none; flex: 1; overflow-y: auto; padding: 8px 12px; margin-top: 6px; display: grid; align-content: start; gap: 2px; }
+        .fd-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 8px; border-radius: 10px; }
+        .fd-row:hover { background: var(--surface); }
+        .fd-row[hidden] { display: none; }
+        .fd-icon { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; font-size: 11px; font-weight: 700;
+            background: var(--surface); color: var(--accent-text); direction: ltr; text-transform: uppercase; }
+        /* Long names wrap onto two lines (cut in the middle of a word when needed), full name on hover */
+        .fd-name { font-size: 14px; line-height: 1.45; word-break: break-word; overflow-wrap: anywhere; unicode-bidi: plaintext;
+            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .fd-name.full { -webkit-line-clamp: unset; display: block; }
+        .fd-meta { font-size: 12px; color: var(--muted); direction: ltr; unicode-bidi: plaintext; }
+        [dir="rtl"] .fd-meta, #files-dialog[dir="rtl"] .fd-meta { text-align: right; }
+        .fd-get { width: 44px; height: 44px; border-radius: 10px; display: grid; place-items: center; color: var(--accent-text); text-decoration: none;
+            border: 1px solid var(--line); }
+        .fd-get svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+        .fd-get:hover, .fd-get:focus-visible { background: var(--surface-hover); outline: none; }
+        .fd-empty { padding: 32px 12px; text-align: center; color: var(--muted); }
+        .fd-foot { padding: 8px 20px 14px; margin: 0; }
+
+        /* Status Toast */
+        #toast {
+            position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+            background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(56, 189, 248, 0.3);
+            border-radius: 20px; padding: 6px 16px; color: #f8fafc; font-size: 13px;
+            z-index: 3000; opacity: 0; transition: opacity 0.3s; pointer-events: none;
+            display: flex; align-items: center; gap: 8px;
+        }
+        #toast.show { opacity: 1; }
+        #elsewhere { position: fixed; inset: 0; z-index: 2500; display: none; place-items: center;
+            background: rgba(2, 6, 23, 0.72); color: #f8fafc; text-align: center; padding: 16px; }
+        #elsewhere.show { display: grid; }
+        #elsewhere .box { max-width: 360px; display: grid; gap: 14px; justify-items: center; }
+        #elsewhere button[hidden] { display: none; }
+
+        /* ---- Shared desktop ----------------------------------------------------------- */
+        .sb-section[hidden] { display: none; }
+        #share-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 1600;
+            display: none; align-items: center; gap: 10px; max-width: calc(100vw - 32px); padding: 5px 6px 5px 12px;
+            border-radius: 999px; border: 1px solid var(--line); background: rgba(15, 23, 42, 0.9); backdrop-filter: blur(8px);
+            color: var(--text); font: 13px/1.4 'Vazirmatn', -apple-system, sans-serif; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); }
+        #share-bar.show { display: flex; }
+        .share-people { display: flex; flex: none; }
+        .share-av { width: 26px; height: 26px; flex: none; border-radius: 50%; display: grid; place-items: center;
+            font-size: 12px; font-weight: 700; color: #fff; border: 2px solid #0f172a; }
+        .share-people .share-av + .share-av { margin-inline-start: -7px; }
+        .share-av.editor { box-shadow: 0 0 0 2px #fff; }
+        .share-av.offline { opacity: 0.4; }
+        .share-status { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .btn.share-btn { min-height: 30px; padding: 4px 12px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+        .btn.share-btn[hidden] { display: none; }
+        .btn:disabled { opacity: 0.5; cursor: default; }
+        #share-prompt { position: fixed; top: 58px; left: 50%; transform: translateX(-50%); z-index: 2600; display: none;
+            width: min(340px, calc(100vw - 32px)); padding: 14px; border-radius: 14px; border: 1px solid var(--accent);
+            background: var(--panel-bg); color: var(--text); font: 14px/1.6 'Vazirmatn', -apple-system, sans-serif;
+            box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6); text-align: center; }
+        #share-prompt.show { display: block; }
+        #share-prompt .btn-grid { margin-top: 10px; }
+        .share-list li { gap: 10px; }
+        .share-people .share-av { position: relative; }
+        .share-av[data-devices]::after { content: attr(data-devices); position: absolute; right: -4px; bottom: -4px;
+            min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: #0f172a; border: 1px solid var(--line);
+            color: var(--text); font-size: 9px; line-height: 12px; text-align: center; }
+        .share-av.share-count { background: #334155; font-size: 10px; width: auto; min-width: 26px; padding: 0 5px; border-radius: 13px; }
+        .select.level-select { width: auto; flex: none; font-size: 16px; min-height: 34px; padding: 4px 6px; }
+        #share-open .res-custom input { text-align: start; }
+        #share-open .res-custom + .toggle-row { margin-top: 8px; }
+        #share-none[hidden], #share-open[hidden] { display: none; }
+        .share-list .share-av { width: 22px; height: 22px; font-size: 11px; border-width: 1px; }
+        body.shared #toast { top: 58px; }        /* below the people bar */
+        #cursors { position: fixed; inset: 0; z-index: 1400; pointer-events: none; overflow: hidden; }
+        .rcursor { position: absolute; top: 0; left: 0; transition: opacity 0.4s; will-change: transform; }
+        .rcursor.idle { opacity: 0; }
+        .rcursor svg { display: block; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5)); }
+        .rcursor span { position: absolute; top: 15px; left: 12px; padding: 0 7px; border-radius: 8px; color: #fff;
+            font: 500 11px/1.7 'Vazirmatn', -apple-system, sans-serif; white-space: nowrap; }
+        #elsewhere p { font-size: 15px; line-height: 1.7; }
+        .toast-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; }
+
+        /* Virtual Trackpad Overlay */
+        #trackpad-overlay {
+            display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+            z-index: 100; touch-action: none;
+        }
+        #trackpad-overlay.active { display: block; }
+    </style>
+</head>
+<body>
+    <!-- Control panel trigger (left edge) -->
+    <button id="menu-trigger" data-i18n-aria="menu" aria-label="abrdesk menu" aria-controls="sidebar" aria-expanded="false" onclick="toggleSidebar()"></button>
+
+    <!-- Control panel -->
+    <aside id="sidebar" dir="ltr" lang="en" data-i18n-aria="panel" aria-label="abrdesk menu" aria-hidden="true">
+        <!-- The menu (owner 2026-11-03, approved sketch): who and where at the top, the
+             things used most as big buttons, the rest in folding parts (one open at a time),
+             and the ways out at the bottom. Ids inside stay as the code uses them. -->
+        <header class="sb-head">
+            <img class="sb-mark" src="/abrdesk-mark.svg" alt="">
+            <div class="sb-title">
+                <b><span data-i18n="brandName">abrdesk</span><span id="sb-computer-name"></span></b>
+                <span class="status-pill" id="conn-pill" data-state="connecting" role="status">
+                    <span class="dot"></span><span id="conn-text" data-i18n="connecting">Connecting…</span>
+                </span>
+            </div>
+            <button class="icon-btn" onclick="toggleSidebar(false)" data-i18n-aria="close" aria-label="Close menu">×</button>
+        </header>
+
+        <!-- The things used most -->
+        <div class="sb-quick" role="toolbar" data-i18n-aria="quickH" aria-label="Quick buttons">
+            <button class="q touch-only" id="q-keyboard" onpointerdown="event.preventDefault()" onclick="triggerNativeKeyboard()"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M7 14h10"/></svg><span data-i18n="qKeyboard">Keyboard</span></button>
+            <button class="q touch-only" id="q-touch" aria-pressed="false" onclick="toggleTrackpadMode()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V11m0-1.5a1.5 1.5 0 0 1 3 0V12m0-1a1.5 1.5 0 0 1 3 0v3.5a6 6 0 0 1-6 6h-1a6 6 0 0 1-5-2.7L4.2 15a1.6 1.6 0 0 1 2.6-1.8L9 15"/></svg><span id="q-touch-label" data-i18n="qTouch">Touch</span></button>
+            <button class="q" id="q-paste" onclick="syncClipboardToRemote()"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4.5V3h6v1.5M9 10h6M9 14h6"/></svg><span data-i18n="qPaste">Paste</span></button>
+            <button class="q" id="btn-fullscreen" onclick="toggleFullscreen()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg><span id="fs-label" data-i18n="fullscreen">Full screen</span></button>
+            <button class="q" id="q-sound" aria-pressed="false" onclick="toggleSpeaker()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg><span data-i18n="qSound">Sound</span></button>
+        </div>
+        <p class="hint touch-only sb-mode-hint" id="mode-hint"></p>
+
+        <div class="sb-body">
+            <details class="acc" name="sb-acc" id="acc-view" open>
+                <summary><span data-i18n="secView">Display</span><small id="view-summary"></small></summary>
+                <div class="in">
+                    <!-- Screen size: four plain choices; "custom" opens the full list and width × height -->
+                    <div id="res-controls">
+                        <div class="chips" role="radiogroup" data-i18n-aria="resSet" aria-label="Resolution">
+                            <button class="chip" role="radio" data-size="auto" onclick="pickSize('auto')" data-i18n="sizeAuto">Auto</button>
+                            <button class="chip" role="radio" data-size="1920x1080" onclick="pickSize('1920x1080')" data-i18n="sizeComputer">Like a computer</button>
+                            <button class="chip" role="radio" data-size="720x1280" onclick="pickSize('720x1280')" data-i18n="sizePhone">Like a phone</button>
+                            <button class="chip" role="radio" data-size="custom" onclick="pickSize('more')" data-i18n="sizeCustom">Custom</button>
+                        </div>
+                        <div id="res-more" hidden>
+                            <select id="res-select" class="select" onchange="setResolution(this.value)" onblur="renderResOptions()" data-i18n-aria="resSet" aria-label="Resolution"></select>
+                            <form id="res-custom" class="res-custom" dir="ltr" hidden novalidate onsubmit="event.preventDefault(); applyCustomRes()">
+                                <input id="res-w" class="select" type="number" inputmode="numeric" min="320" max="4096" dir="ltr" data-i18n-aria="resW" aria-label="Width">
+                                <span aria-hidden="true">×</span>
+                                <input id="res-h" class="select" type="number" inputmode="numeric" min="320" max="4096" dir="ltr" data-i18n-aria="resH" aria-label="Height">
+                                <button class="btn" type="submit" data-i18n="resApply">Apply</button>
+                            </form>
+                        </div>
+                        <p class="hint" id="res-hint" data-i18n="resHint">Auto: the size of this window. Smaller numbers mean bigger text.</p>
+                    </div>
+                    <button class="btn wide" id="btn-zoom-reset" hidden onclick="resetZoom()">⤢ <span data-i18n="zoomReset">Center the screen, normal size</span> <bdi id="zoom-level" dir="ltr"></bdi></button>
+                </div>
+            </details>
+
+            <details class="acc" name="sb-acc" id="acc-clip">
+                <summary><span data-i18n="secClipFiles">Clipboard and files</span></summary>
+                <div class="in">
+                    <!-- Clipboard: see and move text by hand when automatic copy/paste does not work -->
+                    <textarea id="clip-text" class="clip-text" dir="auto" spellcheck="false" data-i18n-ph="clipPh" placeholder="Text you copy on the computer shows up here"></textarea>
+                    <div class="row-sub" id="clip-status" aria-live="polite"></div>
+                    <div class="btn-grid">
+                        <button class="btn" onclick="clipSendToDesktop()" data-i18n="clipSend">⬆ To computer</button>
+                        <button class="btn" onclick="clipCopyToDevice()" data-i18n="clipCopy">⬇ To my device</button>
+                    </div>
+                    <section id="sb-files">
+                        <button class="btn wide" id="open-files" onclick="openFiles()"><span data-i18n="openFiles">The computer's files</span> <bdi id="files-count"></bdi></button>
+                        <!-- An Android computer made before it could take files (filesOff): what to do instead of a failed upload -->
+                        <p class="hint" id="files-off" hidden data-i18n="filesAndroidRestart">To send files to this Android computer, turn it off and on once from the dashboard (its files stay).</p>
+                    </section>
+                </div>
+            </details>
+
+            <details class="acc" name="sb-acc" id="sb-audio">
+                <summary><span data-i18n="secAudio">Sound and microphone</span></summary>
+                <div class="in">
+                    <label class="toggle-row">
+                        <span class="row-text"><span class="row-title" data-i18n="speaker">Computer sound</span><span class="row-sub" id="audio-sub" data-i18n="audioLocked">Turns on with your first tap or click on the screen</span></span>
+                        <button class="switch" id="sw-audio" role="switch" aria-checked="false" data-i18n-aria="speaker" aria-label="Computer sound" onclick="toggleSpeaker()"></button>
+                    </label>
+                    <label class="toggle-row">
+                        <span class="row-text"><span class="row-title" data-i18n="mic">Microphone</span><span class="row-sub" id="mic-sub" data-i18n="off">Off</span></span>
+                        <button class="switch" id="sw-mic" role="switch" aria-checked="false" data-i18n-aria="mic" aria-label="Microphone" onclick="toggleMicrophone()"></button>
+                    </label>
+                </div>
+            </details>
+
+            <!-- Shown when one of its parts is: the owner's sharing, or others being here -->
+            <details class="acc" name="sb-acc" id="acc-share">
+                <summary><span data-i18n="secShare">Share with others</span></summary>
+                <div class="in">
+                    <section id="sb-sharing" hidden>
+                        <div id="share-none">
+                            <button class="btn wide" onclick="createShare()" data-i18n="shareCreate">Create a share link</button>
+                            <p class="hint" data-i18n="shareCreateHint">Others see your computer with this link; control only with your consent.</p>
+                        </div>
+                        <div id="share-open" hidden>
+                            <div class="res-custom" dir="ltr">
+                                <input id="share-link" class="select" readonly dir="ltr" onclick="this.select()" data-i18n-aria="shareLink" aria-label="Share link">
+                                <button class="btn" onclick="copyShareLink()" data-i18n="copy">Copy</button>
+                            </div>
+                            <label class="toggle-row">
+                                <span class="row-text"><span class="row-title" data-i18n="publicLink">Public link</span><span class="row-sub" data-i18n="publicLinkSub">Anyone with the link, even signed out, can watch</span></span>
+                                <button class="switch" id="sw-public" role="switch" aria-checked="false" data-i18n-aria="publicLink" aria-label="Public link" onclick="setPublic(this.getAttribute('aria-checked') !== 'true')"></button>
+                            </label>
+                            <label class="field-label" for="share-user" data-i18n="addPerson">Add a person (USSO user id)</label>
+                            <form class="res-custom" onsubmit="event.preventDefault(); addPerson()">
+                                <input id="share-user" class="select" dir="ltr" autocomplete="off" spellcheck="false" data-i18n-ph="userIdPh" placeholder="user id">
+                                <select id="share-level" class="select level-select">
+                                    <option value="view" data-i18n="lvl_view">View only</option>
+                                    <option value="point" data-i18n="lvl_point">Pointer</option>
+                                    <option value="edit" selected data-i18n="lvl_edit">Edit</option>
+                                    <option value="manage" data-i18n="lvl_manage">Manage</option>
+                                </select>
+                                <button class="btn" type="submit" data-i18n="add">Add</button>
+                            </form>
+                            <ul class="file-list share-list" id="share-acl" aria-live="polite"></ul>
+                            <button class="btn wide" onclick="closeShare()" data-i18n="shareClose">Close the session and revoke the link</button>
+                        </div>
+                    </section>
+                    <!-- Who is here (renderShare); only when someone else is -->
+                    <section id="sb-share" hidden aria-labelledby="h-share">
+                        <h3 id="h-share" class="sub-h" data-i18n="shareH">People here</h3>
+                        <ul class="file-list share-list" id="share-list" aria-live="polite"></ul>
+                    </section>
+                </div>
+            </details>
+
+            <details class="acc" name="sb-acc" id="acc-tools">
+                <summary><span data-i18n="tools">Tools</span></summary>
+                <div class="in">
+                    <section id="sb-tools">
+                        <!-- code-server, proxied by the gateway behind the same sign-in -->
+                        <a class="btn wide" id="vscode-link" href="/code/" target="_blank" rel="noopener" data-i18n="vscode">⌨ VS Code in the browser</a>
+                        <p class="hint" data-i18n="vscodeHint">Same files and terminal as the computer, in its own tab.</p>
+                    </section>
+                </div>
+            </details>
+
+            <details class="acc" name="sb-acc" id="acc-status">
+                <summary><span data-i18n="secStatus">Status</span><small id="status-summary"></small></summary>
+                <div class="in">
+                    <div class="stat-row"><span data-i18n="latency">Response time</span><b id="stat-latency">—</b></div>
+                    <!-- The two parts of that delay (measureLatency); only when Cloudflare is in front -->
+                    <div class="stat-row sub edge-row" hidden><span data-i18n="latEdge">To Cloudflare</span><b id="stat-edge">—</b></div>
+                    <div class="stat-row sub edge-row" hidden><span data-i18n="latOrigin">Cloudflare to server</span><b id="stat-origin">—</b></div>
+                    <div class="stat-row"><span data-i18n="res">Screen size</span><b id="stat-res" dir="ltr">—</b></div>
+                    <div class="stat-row" id="stat-mem-row" hidden><span data-i18n="memory">Memory</span><b id="stat-mem" dir="ltr">—</b></div>
+                    <button class="btn wide" onclick="reconnectNow()" data-i18n="reconnect">↻ Reconnect</button>
+                </div>
+            </details>
+
+            <details class="acc" name="sb-acc" id="acc-help">
+                <summary><span data-i18n="help">Help</span></summary>
+                <div class="in">
+                    <ul class="sb-help-list">
+                        <li data-i18n-html="help1">Copy and paste between your device and the computer is automatic: <kbd>⌘/Ctrl C</kbd> and <kbd>⌘/Ctrl V</kbd></li>
+                        <li data-i18n-html="help2">To type Persian, just switch your own keyboard to Persian.</li>
+                        <li data-i18n-html="help3">Paste a copied image or file straight into an app with <kbd>⌘/Ctrl V</kbd>.</li>
+                        <li class="not-touch" data-i18n-html="help4">Open or close this menu: <kbd>Ctrl+Alt+Shift</kbd></li>
+                    </ul>
+                </div>
+            </details>
+        </div>
+
+        <!-- The ways out: this computer's page in the dashboard, and support (members of its workspace) -->
+        <footer class="sb-foot" id="sb-links" hidden>
+            <a class="sb-link" id="link-computer" target="_blank" rel="noopener"><span data-i18n="linkComputer">This computer's page</span><small data-i18n="linkComputerSub">Turn off, upgrade, billing</small></a>
+            <a class="sb-link" id="link-support" target="_blank" rel="noopener"><span data-i18n="linkSupport">Support</span><small class="go" aria-hidden="true"></small></a>
+        </footer>
+    </aside>
+
+    <!-- Floating buttons (touch devices only) -->
+    <div class="mobile-fab touch-only">
+        <button class="fab-btn" onclick="toggleSidebar()" data-i18n-aria="menuShort" aria-label="Menu">☰</button>
+        <button class="fab-btn" id="fab-trackpad" aria-pressed="false" onclick="toggleTrackpadMode()" data-i18n-aria="trackpad" aria-label="Trackpad">🖱️</button>
+        <button class="fab-btn" onpointerdown="event.preventDefault()" onclick="triggerNativeKeyboard()" data-i18n-aria="keyboard" aria-label="Keyboard">⌨️</button>
+    </div>
+
+    <!-- Files (owner 2026-11-04: "work with files in a big window over the whole page"):
+         the computer's Downloads folder, upload with progress, search, download -->
+    <dialog id="files-dialog" aria-labelledby="fd-title">
+        <div class="fd-box">
+            <header class="fd-head">
+                <div class="fd-title"><h2 id="fd-title" data-i18n="filesTitle">The computer's files</h2><span id="fd-where" data-i18n="filesWhere">The computer's Downloads folder</span></div>
+                <button class="icon-btn" onclick="closeFiles()" data-i18n-aria="closeNotice" aria-label="Close">×</button>
+            </header>
+            <div class="fd-tools">
+                <button class="btn primary" onclick="document.getElementById('fd-picker').click()" data-i18n="upload">⬆ Send a file to the computer</button>
+                <input type="file" id="fd-picker" multiple hidden onchange="fdUpload([...this.files]); this.value = ''">
+                <input type="search" id="fd-search" class="select" data-i18n-ph="filesSearch" placeholder="Search file names" oninput="renderFileRows()" autocomplete="off">
+            </div>
+            <div class="fd-progress" id="fd-progress" hidden><div class="fd-bar"><span id="fd-bar"></span></div><small id="fd-progress-text"></small></div>
+            <p class="fd-drop not-touch" data-i18n="filesDropHere">Drop files anywhere in this window to send them to the computer.</p>
+            <ul class="fd-list" id="fd-list" aria-live="polite"></ul>
+            <p class="hint fd-foot" data-i18n="filesHint">Files you download on the computer show up here.</p>
+        </div>
+    </dialog>
+
+    <!-- Memory nearly full (checkMemory) -->
+    <div id="mem-banner" role="alert">
+        <span><span id="mem-banner-text"></span> <a id="mem-banner-link" target="_blank" rel="noopener" hidden></a></span>
+        <button type="button" onclick="closeMemoryBanner()" data-i18n-aria="closeNotice" aria-label="Close">×</button>
+    </div>
+
+    <!-- Special keys above the phone keyboard: Ctrl, Alt, Shift, Esc, arrows... (setupSpecialKeys) -->
+    <div id="xkeys" role="toolbar" data-i18n-aria="specialKeys" aria-label="Special keys">
+        <div class="xk-row" id="xkeys-top"></div>
+        <div class="xk-row" id="xkeys-bottom"></div>
+    </div>
+
+    <!-- Hidden keyboard proxy for mobile -->
+    <input type="text" id="hidden-keyboard-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+
+    <!-- Full-page message (showBlocking): waiting for the owner, session ended, removed -->
+    <div id="elsewhere" role="dialog" aria-modal="true" aria-labelledby="elsewhere-msg">
+        <div class="box">
+            <p id="elsewhere-msg"></p>
+            <button class="btn primary" hidden></button>
+        </div>
+    </div>
+
+    <!-- Shared desktop: who is here and who edits; the one action that fits your role -->
+    <div id="share-bar" role="region" data-i18n-aria="shareH" aria-label="People here">
+        <div class="share-people" id="share-people"></div>
+        <span class="share-status" id="share-status" aria-live="polite"></span>
+        <button class="btn share-btn" id="share-action" hidden></button>
+    </div>
+    <!-- To the editor: someone asks for control -->
+    <div id="share-prompt" role="alertdialog" aria-labelledby="share-prompt-msg">
+        <p id="share-prompt-msg"></p>
+        <div class="btn-grid">
+            <button class="btn primary" onclick="answerRequest(true)" data-i18n="give">Give</button>
+            <button class="btn" onclick="answerRequest(false)" data-i18n="refuse">No</button>
+        </div>
+    </div>
+    <!-- The others' pointers, drawn over the desktop -->
+    <div id="cursors" aria-hidden="true"></div>
+
+    <!-- Status Toast -->
+    <div id="toast">
+        <span class="toast-dot" id="toast-dot"></span>
+        <span id="toast-msg">Connecting...</span>
+    </div>
+
+    <!-- Virtual Trackpad Touch Grabber (only active when enabled) -->
+    <div id="trackpad-overlay"></div>
+
+    <!-- Display Stage -->
+    <div id="display"></div>
+
+    <!-- Hidden Textarea Input Bridge for Rock-Solid Persian Typing & Native Clipboard -->
+    <textarea id="input-bridge" 
+              autocapitalize="off" 
+              autocomplete="off" 
+              autocorrect="off" 
+              spellcheck="false" 
+              style="position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; z-index: -1;"></textarea>
+
+    <!-- Drag & Drop Overlay Zone for files -->
+    <div id="drop-overlay" style="display:none; position:fixed; inset:0; background:rgba(14,165,233,0.25); z-index:99999; border:3px dashed #38bdf8; align-items:center; justify-content:center; pointer-events:none;">
+        <div data-i18n="drop" style="background:#0f172a; padding:18px 36px; border-radius:12px; color:#fff; font-weight:bold; font-size:16px; box-shadow:0 10px 25px rgba(0,0,0,0.5);">📥 Drop files to upload them to the computer's Downloads</div>
+    </div>
+
+    <script>
+        let client = null;
+        let tunnel = null;
+        let pingInterval = null;
+        let isTrackpadMode = false;
+        // Touch devices (phones/tablets) render the desktop at 2x the page size and scale it
+        // down: Plasma at a phone's 390px width is unusable, and phone screens are DPR >= 2,
+        // so one desktop pixel stays one device pixel (sharp).
+        const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
+        const REMOTE_FACTOR = IS_TOUCH ? 2 : 1;
+        document.documentElement.classList.toggle('touch', IS_TOUCH);
+
+        // ---- Desktop resolution -------------------------------------------------------
+        // The user picks the remote size in the panel (remembered per browser):
+        // - 'auto': follows this browser window (page size x REMOTE_FACTOR), also on resize
+        // - a standard desktop or mobile size, or 'custom' (udesk.res.custom): fixed sizes,
+        //   fitted to the page and centered
+        const RES_PRESETS = [
+            { group: 'resDesktop', sizes: [['1280x720', 'HD'], ['1366x768', 'Laptop'], ['1440x900', 'WXGA+'],
+                ['1600x900', 'HD+'], ['1920x1080', 'Full HD'], ['2560x1440', 'QHD']] },
+            { group: 'resMobile', sizes: [['540x960', 'qHD'], ['720x1280', 'HD'], ['1080x1920', 'Full HD'],
+                ['1080x2400', 'Full HD+']] },
+        ];
+        const RES_CHOICES = ['auto', 'custom', ...RES_PRESETS.flatMap(g => g.sizes.map(s => s[0]))];
+        const RES_MIN = 320, RES_MAX = 4096;    // what the gateway allows (server.js clampSize)
+        const clampRes = (n) => Math.min(RES_MAX, Math.max(RES_MIN, Math.round(n)));
+        const loadPref = (key) => { try { return localStorage.getItem(key); } catch (e) { return null; } };
+        const savePref = (key, v) => { try { localStorage.setItem(key, v); } catch (e) {} };
+        // Older choices (e.g. 'f1.5') are no longer offered: back to auto
+        let resPref = RES_CHOICES.includes(loadPref('udesk.res')) ? loadPref('udesk.res') : 'auto';
+        let customRes = /^\d+x\d+$/.test(loadPref('udesk.res.custom') || '') ? loadPref('udesk.res.custom') : '1920x1080';
+        // Page size the desktop is fitted to. On phones it follows width changes only: the
+        // soft keyboard shrinks the height, and the desktop must not shrink with it.
+        let viewW = window.innerWidth, viewH = window.innerHeight;
+
+        function remoteSizeFor(pref) {
+            if (pref === 'auto') return [clampRes(viewW * REMOTE_FACTOR), clampRes(viewH * REMOTE_FACTOR)];
+            const [w, h] = (pref === 'custom' ? customRes : pref).split('x').map(Number);
+            return [clampRes(w), clampRes(h)];
+        }
+        const remoteSize = () => remoteSizeFor(resPref);
+        const isFixedRes = () => resPref !== 'auto';
+
+        // ---- Local zoom (pinch) ---------------------------------------------------------
+        // Zoom only scales the picture in the browser; the desktop's resolution stays. The
+        // desktop is fitted to the page (fit), times zoom, and moved by (panX, panY): the
+        // page position of its top-left corner. Pointer positions map back the same way.
+        const ZOOM_MAX = 5;
+        let zoom = 1, panX = 0, panY = 0;
+        let moved = false;                  // the user moved or zoomed it (until reset)
+        let viewScale = 1 / REMOTE_FACTOR;  // page pixels per desktop pixel, set by applyView
+
+        function applyView(display = client && client.getDisplay()) {
+            if (!display || !display.getWidth()) return;
+            const w = display.getWidth(), h = display.getHeight();
+            const scale = Math.min(viewW / w, viewH / h) * zoom;
+            // Placed in the part of the page the user sees: an open phone keyboard covers
+            // the bottom, so the picture moves above it (view-fit.js, owner 2026-11-02)
+            const v = visibleArea();
+            const x = placeAxis(w * scale, v.x, v.w, panX, moved);
+            const y = placeAxis(h * scale, v.y, v.h, panY, moved);
+            display.scale(scale);
+            display.getElement().style.transform = 'translate(' + x + 'px, ' + y + 'px)';
+            // Only the live connection's view drives input (a pending one is still hidden)
+            if (!client || display === client.getDisplay()) {
+                viewScale = scale; panX = x; panY = y;
+                updateStats();
+                placeRemoteCursors();
+            }
+        }
+
+        // The visible part of the page, in the desktop area's own coordinates. The visual
+        // viewport excludes a phone's keyboard; innerHeight does not on most phones.
+        function visibleArea() {
+            const r = document.getElementById('display').getBoundingClientRect();
+            const v = window.visualViewport;
+            const area = v ? { x: v.offsetLeft - r.left, y: v.offsetTop - r.top, w: v.width, h: v.height }
+                           : { x: -r.left, y: -r.top, w: window.innerWidth, h: window.innerHeight };
+            // The special-keys bar sits on top of the phone keyboard: the picture goes above it
+            const bar = document.getElementById('xkeys');
+            if (bar && bar.classList.contains('show')) area.h = Math.max(0, area.h - bar.offsetHeight);
+            return area;
+        }
+        if (window.visualViewport) {
+            // The keyboard opening or closing changes only the visual viewport on many phones
+            window.visualViewport.addEventListener('resize', () => applyView());
+            window.visualViewport.addEventListener('scroll', () => applyView());
+        }
+
+        // Back to the whole screen, centered (the button in the menu)
+        function resetZoom() {
+            zoom = 1;
+            moved = false;
+            applyView();
+        }
+
+        // ---- Words ------------------------------------------------------------------
+        // English only (owner, 2026-11-05: the product is international). The page's own
+        // text is already English; these fill the parts drawn later, by key.
+        const I18N = {
+            en: {
+                openFiles: "The computer's files", filesTitle: "The computer's files", filesWhere: "The computer's Downloads folder", filesWhereWin: 'The Shared folder in Windows', filesWhereAndroid: "Android's Download folder (the Files app)",
+                filesAndroidRestart: 'To send files to this Android computer, turn it off and on once from the dashboard (its files stay).',
+                filesAndroidStarting: 'Android is still starting: wait a minute, then try again.',
+                filesSearch: 'Search file names', filesDropHere: 'Drop files anywhere in this window to send them to the computer.', filesNoMatch: 'No file with that name.',
+                ageNow: 'just now', ageMin: '{0} min ago', ageHour: '{0} h ago', ageYesterday: 'yesterday',
+                brandName: 'abrdesk', quickH: 'Quick buttons', qKeyboard: 'Keyboard', qTouch: 'Touch', qMouse: 'Mouse', qPaste: 'Paste', qSound: 'Sound',
+                secView: 'Display', secClipFiles: 'Clipboard and files', secAudio: 'Sound and microphone', secShare: 'Share with others', secStatus: 'Status',
+                sizeAuto: 'Auto', sizeComputer: 'Like a computer', sizePhone: 'Like a phone', sizeCustom: 'Custom',
+                linkComputer: "This computer's page", linkComputerSub: 'Turn off, upgrade, billing', linkSupport: 'Support', statusMem: 'memory {0}%',
+                menu: 'abrdesk menu', menuShort: 'Menu', panel: 'abrdesk menu', close: 'Close menu',
+                connecting: 'Connecting…', connected: 'Connected', reconnecting: 'Reconnecting…', offline: 'Offline',
+                // A home computer: waking it, and why it cannot be reached (home-connect.js)
+                ...HOME_TEXT,
+                conn: 'Connection', latency: 'Response time', res: 'Screen size', memory: 'Memory', closeNotice: 'Close', upgradePackage: 'Get a bigger package',
+                memoryHigh: "This computer's memory is almost full ({0}). Close some Chrome tabs or programs, or they may be closed on their own.",
+                latEdge: 'To Cloudflare', latOrigin: 'Cloudflare to server',
+                resSet: 'Resolution', resHint: 'Auto: the size of this window. Smaller numbers mean bigger text.',
+                resAuto: 'Auto (this window)', resDesktop: 'Computer', resMobile: 'Mobile (portrait)',
+                resCustom: 'Custom', resW: 'Width', resH: 'Height', resApply: 'Apply',
+                zoomReset: 'Center the screen, normal size',
+                resOwnerOnly: "The computer's owner sets its size.",
+                shareH: 'People here', you: '(you)', roleOwner: 'owner', roleEditor: 'in control', roleViewer: 'viewing',
+                youEdit: 'You are in control', editorIs: '{0} is in control', waitingAnswer: 'Waiting for an answer…',
+                ownerAway: 'The owner is disconnected…',
+                askControl: 'Ask for control', cancelRequest: 'Cancel', giveBack: 'Give control back', takeBack: 'Take control back',
+                wantsControl: '{0} asks for control', give: 'Give', refuse: 'No',
+                controlGiven: 'You are in control', controlLost: '{0} is in control now', controlNobody: 'Nobody is in control now', requestEnded: 'Your request was not accepted',
+                viewerHint: 'Ask for control to use the computer', removeGuest: 'Remove {0}',
+                takeIdle: 'Take control', editorIdle: '{0} is in control, not active',
+                waitOwner: "Waiting for the computer's owner…", shareEnded: 'The session ended.', shareOwnerLeft: 'The session ended: the owner left.',
+                shareKicked: 'The owner removed you from the session.', shareFull: 'This session is full.', rejoin: 'Join again',
+                shareRevoked: 'Your access to this computer has ended. To use it again, ask its owner for a new link.',
+                linkSlow: 'Slow connection, holding on…',
+                continueHere: 'Continue on this device', controlOnDevice: 'Control is on your {0}',
+                controlToDevice: 'Control moved to {0}', otherDevice: 'other device', thisDevice: '(this device)',
+                mutedOtherDevice: 'Plays on your active device',
+                roleEdit: 'may edit', rolePoint: 'pointer', anonViewers: '{0} signed-out viewers',
+                viewOnlyHint: 'You can only watch', shareFailed: 'Failed', linkCopied: 'Link copied',
+                lvl_view: 'View only', lvl_point: 'Pointer', lvl_edit: 'Edit', lvl_manage: 'Manage',
+                sharingH: 'Sharing', shareCreate: 'Create a share link',
+                shareCreateHint: 'Others see your computer with this link; control only with your consent.',
+                shareLink: 'Share link', copy: 'Copy', publicLink: 'Public link',
+                publicLinkSub: 'Anyone with the link, even signed out, can watch', addPerson: 'Add a person (USSO user id)',
+                userIdPh: 'user id', add: 'Add', shareClose: 'Close the session and revoke the link',
+                qGood: 'Excellent', qMid: 'Good', qBad: 'Poor',
+                fullscreen: 'Full screen', exitFullscreen: 'Exit full screen', fsDenied: 'The browser blocked full screen',
+                reconnect: '↻ Reconnect',
+                tools: 'Tools',
+                vscode: '⌨ VS Code in the browser',
+                vscodeHint: 'Same files and terminal as the computer, in its own tab.',
+                audio: 'Audio', speaker: 'Computer sound', audioLocked: 'Turns on with your first tap or click on the screen',
+                on: 'On', off: 'Off', muted: 'Muted', noAudio: 'This browser cannot play audio',
+                mic: 'Microphone', micDenied: "Permission denied; allow it in the browser's site settings",
+                micSending: 'Sending your voice to the computer',
+                micReady: 'On; audio flows when a computer app uses the microphone',
+                unsupported: 'Not supported in this browser',
+                filesH: 'Files <small>the computer\'s Downloads folder</small>', upload: '⬆ Send a file to the computer',
+                filesHWin: 'Files <small>the Shared folder on the Windows computer</small>',
+                dropWin: "📥 Drop files to upload them to Windows' Shared folder", uploadedWin: '✅ {0} file(s) saved to Shared',
+                dropAndroid: "📥 Drop files to upload them to Android's Download folder", uploadedAndroid: '✅ {0} file(s) saved to Download (open the Files app)',
+                dropHint: 'Or drop files on the page. ', filesHint: 'Files you download on the computer show up here.',
+                noFiles: 'No files yet. Files you download on the computer show up here.', filesUnavailable: 'File list unavailable.',
+                download: 'Download {0}', drop: "📥 Drop files to upload them to the computer's Downloads",
+                uploading: 'Uploading {0} file(s)…', uploaded: '✅ {0} file(s) saved to Downloads', uploadFailed: 'Upload failed',
+                pasted: '📋 Pasted', textPasted: '📋 Text pasted', copiedFromRemote: '📋 Copied from the computer',
+                clipDenied: 'Clipboard access denied',
+                elsewhere: 'The computer was opened in another tab or device.', useHere: 'Use it here',
+                clipH: 'Clipboard', clipPh: 'Text you copy on the computer shows up here',
+                clipSend: '⬆ To computer', clipCopy: '⬇ To my device',
+                clipHint: 'Type or edit text and send it to the computer, then press Ctrl+V there.',
+                clipFromDesktop: 'From the computer · {0}', clipToDesktop: 'Sent to the computer · {0}',
+                clipCopied: 'Copied to your device clipboard', clipEmpty: 'Nothing to send',
+                clipLatinOnly: "VNC's clipboard carries Latin text only; paste other text with Ctrl+V on the computer (it is typed)",
+                touchH: 'Touch & keyboard', touchMode: 'Touch mode', direct: 'Direct touch', trackpad: 'Trackpad',
+                modeDirect: 'Direct touch mode', modeTrackpad: 'Trackpad mode',
+                hintTrackpad: 'One finger: move pointer · Tap: click · Two fingers: right click and scroll · Pinch: zoom',
+                hintDirect: 'Tap anywhere to click · Press and hold: right click · Two fingers: zoom and move',
+                specialKeys: 'Special keys', fnKeys: 'F1 to F12 and shortcuts', hideKeyboard: 'Close the keyboard', winKey: 'Windows key', enterKey: 'Enter',
+                keyboard: 'Keyboard', keyboardBtn: '⌨ Keyboard', pastePhone: '📋 Paste from phone',
+                help: 'Help',
+                help1: 'Copy and paste between your device and the computer is automatic: <kbd>⌘/Ctrl C</kbd> and <kbd>⌘/Ctrl V</kbd>',
+                help2: 'To type Persian, just switch your own keyboard to Persian.',
+                help3: 'Paste a copied image or file straight into an app with <kbd>⌘/Ctrl V</kbd>.',
+                help4: 'Open or close this menu: <kbd>Ctrl+Alt+Shift</kbd>',
+            },
+        };
+        const LANG = 'en';
+        const tr = (key, arg) => (I18N.en[key] ?? key).replace('{0}', arg);
+
+        function applyLanguage() {
+            document.documentElement.lang = LANG;
+            const sb = document.getElementById('sidebar');
+            sb.lang = LANG;
+            sb.dir = 'ltr';
+            document.getElementById('drop-overlay').dir = sb.dir;
+            document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = tr(el.dataset.i18n); });
+            document.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = tr(el.dataset.i18nHtml); });
+            document.querySelectorAll('[data-i18n-aria]').forEach(el => el.setAttribute('aria-label', tr(el.dataset.i18nAria)));
+            document.querySelectorAll('[data-i18n-ph]').forEach(el => { el.placeholder = tr(el.dataset.i18nPh); });
+        }
+        applyLanguage();
+
+        // This computer's page in the dashboard and support (members of its workspace only)
+        function showLinks(links) {
+            const box = document.getElementById('sb-links');
+            const ok = links && links.computer && links.support;
+            box.hidden = !ok;
+            if (!ok) return;
+            document.getElementById('link-computer').href = links.computer;
+            document.getElementById('link-support').href = links.support;
+        }
+
+        // The status part's one-line summary: how the connection is, and memory in use
+        function updateStatusSummary() {
+            const lat = document.getElementById('stat-latency').textContent.split('·')[0].trim();
+            const memRow = !document.getElementById('stat-mem-row').hidden;
+            const m = /([\d.]+) \/ ([\d.]+)/.exec(document.getElementById('stat-mem').textContent);
+            const mem = memRow && m ? tr('statusMem', Math.round(100 * m[1] / m[2])) : '';
+            document.getElementById('status-summary').textContent = [lat !== '—' ? lat : '', mem].filter(Boolean).join(' · ');
+        }
+
+        ['stat-latency', 'stat-mem', 'stat-mem-row'].forEach((id) => new MutationObserver(updateStatusSummary)
+            .observe(document.getElementById(id), { childList: true, characterData: true, subtree: true, attributes: true }));
+
+        function showToast(msg, color = '#22c55e', duration = 3000) {
+            const toast = document.getElementById('toast');
+            document.getElementById('toast-msg').innerText = msg;
+            document.getElementById('toast-dot').style.background = color;
+            toast.classList.add('show');
+            setTimeout(() => toast.classList.remove('show'), duration);
+        }
+
+        // ---- Memory nearly full ------------------------------------------------------
+        // Owner 2026-11-02: Chrome tabs crashed ("Aw, Snap", error 5) when the computer hit
+        // its memory limit. The gateway reports use and limit (/api/memory, from the
+        // cluster); at 90% a banner asks to close tabs. Closed by the user, it comes back
+        // after 10 minutes if memory is still that full.
+        const MEMORY_CHECK_MS = 30000, MEMORY_SNOOZE_MS = 10 * 60000;
+        let memorySnoozedUntil = 0, memoryShown = false;
+        const gb = (b) => (b / 1024 ** 3).toFixed(1);
+        function memoryText(m) { return '⁦' + gb(m.used) + ' / ' + gb(m.limit) + ' GB⁩'; }
+        function showMemory(m) {
+            const known = typeof m.used === 'number' && typeof m.limit === 'number';
+            document.getElementById('stat-mem-row').hidden = !known;
+            if (known) document.getElementById('stat-mem').textContent = gb(m.used) + ' / ' + gb(m.limit) + ' GB';
+            const show = !!m.high && Date.now() >= memorySnoozedUntil;
+            if (show) {
+                const banner = document.getElementById('mem-banner');
+                banner.dir = 'ltr';
+                document.getElementById('mem-banner-text').textContent = tr('memoryHigh', memoryText(m));
+                // Members of the computer's workspace: its dashboard page, where a bigger package is chosen
+                const link = document.getElementById('mem-banner-link');
+                link.hidden = !m.manage;
+                if (m.manage) { link.href = m.manage; link.textContent = tr('upgradePackage'); }
+            }
+            document.getElementById('mem-banner').classList.toggle('show', show);
+            memoryShown = show;
+        }
+        function closeMemoryBanner() {
+            memorySnoozedUntil = Date.now() + MEMORY_SNOOZE_MS;
+            document.getElementById('mem-banner').classList.remove('show');
+            memoryShown = false;
+        }
+        async function checkMemory() {
+            if (!client || document.hidden) return;
+            try {
+                const r = await fetch('/api/memory' + filesQuery(), { cache: 'no-store' });
+                if (r.ok) showMemory(await r.json());
+            } catch (e) { /* a missed check is fine: the next one comes in 30 s */ }
+        }
+        setInterval(checkMemory, MEMORY_CHECK_MS);
+        setTimeout(checkMemory, 8000);      // soon after the page connects
+
+        // ---- Control panel ---------------------------------------------------------
+        let latencyTimer = null;
+
+        function toggleSidebar(force) {
+            const sb = document.getElementById('sidebar');
+            const open = typeof force === 'boolean' ? force : !sb.classList.contains('open');
+            sb.classList.toggle('open', open);
+            sb.setAttribute('aria-hidden', String(!open));
+            document.body.classList.toggle('panel-open', open);
+            document.getElementById('menu-trigger').setAttribute('aria-expanded', String(open));
+            clearInterval(latencyTimer);
+            if (open) {
+                document.getElementById('sb-sharing').hidden = !amOwner();
+                loadOwnSession();
+                renderResOptions();
+                updateStats();
+                checkMemory();
+                measureLatency();
+                latencyTimer = setInterval(measureLatency, 3000);
+                refreshFiles();
+            }
+        }
+
+        // Ctrl+Alt+Shift toggles the panel (the Guacamole convention)
+        window.addEventListener('keydown', (e) => {
+            if (e.ctrlKey && e.altKey && e.shiftKey && ['Control', 'Alt', 'Shift'].includes(e.key)) toggleSidebar();
+        });
+
+        function setConnectionState(state) {
+            const pill = document.getElementById('conn-pill');
+            pill.dataset.state = state;
+            // data-i18n follows, so a language refresh (applyLanguage) keeps this state's words
+            const text = document.getElementById('conn-text');
+            text.dataset.i18n = state;
+            text.innerText = tr(state);
+            updateStats();
+        }
+
+        function updateStats() {
+            const d = client && client.getDisplay();
+            document.getElementById('stat-res').innerText = d && d.getWidth() ? d.getWidth() + '×' + d.getHeight() : '—';
+            const zoomed = zoom > 1;
+            // Always there on phones and tablets (two fingers move the screen); elsewhere
+            // only when zoomed
+            document.getElementById('btn-zoom-reset').hidden = !(IS_TOUCH || zoomed || moved);
+            document.getElementById('zoom-level').textContent = zoomed ? Math.round(zoom * 100) + '%' : '';
+        }
+
+        // LRI..PDI: in the Persian (RTL) panel "780×1688" would read "1688×780"
+        const sizeText = (w, h) => '⁦' + w + '×' + h + '⁩';
+
+        // Auto and custom show the size they give right now
+        function renderResOptions() {
+            const select = document.getElementById('res-select');
+            const option = (value, text) => new Option(text, value, false, value === resPref);
+            // Rebuilt only when its content changes and it is not in use: status updates
+            // come often, and a rebuilt list closes under the user's finger (2026-11-03)
+            const sig = JSON.stringify([LANG, resPref, remoteSizeFor('auto'), remoteSizeFor('custom')]);
+            if (select.dataset.sig !== sig && document.activeElement !== select) {
+            select.dataset.sig = sig;
+            select.replaceChildren(
+                option('auto', tr('resAuto') + ' · ' + sizeText(...remoteSizeFor('auto'))),
+                ...RES_PRESETS.map(g => {
+                    const group = document.createElement('optgroup');
+                    group.label = tr(g.group);
+                    group.append(...g.sizes.map(([value, name]) => option(value, sizeText(...value.split('x')) + ' · ' + name)));
+                    return group;
+                }),
+                option('custom', tr('resCustom') + ' · ' + sizeText(...remoteSizeFor('custom'))),
+            );
+            }
+            const [cw, ch] = remoteSizeFor('custom');
+            document.getElementById('res-custom').hidden = resPref !== 'custom';
+            for (const [id, v] of [['res-w', cw], ['res-h', ch]]) {
+                const input = document.getElementById(id);
+                if (document.activeElement !== input) input.value = v;   // never under the user's typing
+            }
+            // Shared desktop: the owner sets the size, for everyone
+            const owner = amOwner();
+            select.disabled = !owner;
+            document.querySelectorAll('#res-custom input, #res-custom button').forEach(el => { el.disabled = !owner; });
+            document.getElementById('res-hint').textContent = tr(owner ? 'resHint' : 'resOwnerOnly');
+            // The four plain choices; any other size shows as "custom" with the full list open
+            const QUICK = { auto: 'sizeAuto', '1920x1080': 'sizeComputer', '720x1280': 'sizePhone' };
+            const chosen = showMoreSizes || !QUICK[resPref] ? 'custom' : resPref;
+            document.querySelectorAll('#res-controls .chip').forEach((c) => {
+                c.setAttribute('aria-checked', String(c.dataset.size === chosen));
+                c.disabled = !owner;
+            });
+            document.getElementById('res-more').hidden = chosen !== 'custom';
+            document.getElementById('view-summary').textContent = tr(QUICK[chosen] || 'sizeCustom');
+        }
+
+        // A size chip: one of the plain sizes, or 'more' to choose from the full list
+        let showMoreSizes = false;
+        function pickSize(value) {
+            if (value === 'more') { showMoreSizes = true; renderResOptions(); return; }
+            showMoreSizes = false;
+            if (value === resPref) { renderResOptions(); return; }
+            setResolution(value);
+        }
+
+        function setResolution(value) {
+            if (!RES_CHOICES.includes(value) || !amOwner()) return;
+            resPref = value;
+            savePref('udesk.res', value);
+            zoom = 1;                       // a new size starts unzoomed
+            // One choice for all of the owner's devices: the gateway passes it on, and the
+            // active device applies it (applyActiveDevice). Without presence: right here.
+            if (share) presenceSend({ t: 'resolution', value: value === 'custom' ? customRes : value });
+            else if (client) client.sendSize(...remoteSize());
+            applyView();
+            renderResOptions();
+        }
+
+        function applyCustomRes() {
+            const w = parseInt(document.getElementById('res-w').value, 10);
+            const h = parseInt(document.getElementById('res-h').value, 10);
+            if (!(w > 0 && h > 0)) return;
+            customRes = clampRes(w) + 'x' + clampRes(h);
+            savePref('udesk.res.custom', customRes);
+            setResolution('custom');
+        }
+
+        // Cloudflare locations (colo, IATA airport codes) users here are likely to reach
+        const COLO_NAMES = {
+            FRA: 'Frankfurt', AMS: 'Amsterdam', LHR: 'London', CDG: 'Paris', ARN: 'Stockholm', HEL: 'Helsinki',
+            VIE: 'Vienna', WAW: 'Warsaw', MXP: 'Milan', OTP: 'Bucharest', SOF: 'Sofia', IST: 'Istanbul',
+            EVN: 'Yerevan', TBS: 'Tbilisi', DXB: 'Dubai', DOH: 'Doha', BAH: 'Bahrain', KWI: 'Kuwait',
+            MCT: 'Muscat', BGW: 'Baghdad', EBL: 'Erbil', IKA: 'Tehran',
+        };
+
+        function showMs(el, ms, suffix) {
+            const num = document.createElement('bdi');
+            num.dir = 'ltr';
+            num.textContent = ms + ' ms' + (suffix ? ' · ' + suffix : '');
+            el.replaceChildren(num);
+        }
+
+        // Where the delay is: two round trips, one after the other. /cdn-cgi/trace is
+        // answered by the Cloudflare edge itself (it also names the location, colo); the
+        // ping goes on through Cloudflare and Traefik to this gateway. Their difference is
+        // the Cloudflare -> server part. Without Cloudflare in front, only the total shows.
+        async function timedFetch(url) {
+            const t0 = performance.now();
+            const r = await fetch(url, { cache: 'no-store' });
+            const body = await r.text();
+            return { ms: Math.round(performance.now() - t0), r, body };
+        }
+
+        // Diagnostics for us, not users (they would only be confused): the split shows
+        // only with ?diag in the address
+        const DIAG = new URLSearchParams(location.search).has('diag');
+
+        async function measureLatency() {
+            const el = document.getElementById('stat-latency');
+            const edgeEl = document.getElementById('stat-edge'), originEl = document.getElementById('stat-origin');
+            let edge = null;
+            if (DIAG) try {
+                const t = await timedFetch('/cdn-cgi/trace');
+                const colo = /^colo=(\w+)$/m.exec(t.body);
+                if (t.r.ok && colo) edge = { ms: t.ms, colo: colo[1] };
+            } catch (e) { /* no Cloudflare in front */ }
+            try {
+                const t = await timedFetch('/favicon.ico?ping=' + Date.now());
+                // A Cloudflare cache hit never reached the server: not a measure of it
+                if (t.r.headers.get('cf-cache-status') === 'HIT') return;
+                const ms = t.ms;
+                document.querySelectorAll('.edge-row').forEach(row => { row.hidden = !edge; });
+                if (edge) {
+                    showMs(edgeEl, edge.ms, COLO_NAMES[edge.colo] ? COLO_NAMES[edge.colo] + ' (' + edge.colo + ')' : edge.colo);
+                    showMs(originEl, Math.max(0, ms - edge.ms));
+                }
+                const q = ms < 80 ? ['q-good', tr('qGood')] : ms < 200 ? ['q-mid', tr('qMid')] : ['q-bad', tr('qBad')];
+                el.className = q[0];
+                const num = document.createElement('bdi');
+                num.dir = 'ltr';
+                num.textContent = ms + ' ms';
+                el.replaceChildren(q[1] + ' · ', num);
+            } catch (e) {
+                el.className = 'q-bad';
+                el.innerText = tr('offline');
+            }
+        }
+
+        function toggleFullscreen() {
+            if (document.fullscreenElement) {
+                document.exitFullscreen();
+                return;
+            }
+            document.documentElement.requestFullscreen().then(() => {
+                // Chrome: also capture Esc, Cmd/Ctrl+W etc. so they reach the desktop
+                if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
+            }).catch(() => showToast(tr('fsDenied'), '#f59e0b'));
+        }
+        document.addEventListener('fullscreenchange', () => {
+            document.getElementById('fs-label').innerText = tr(document.fullscreenElement ? 'exitFullscreen' : 'fullscreen');
+        });
+        if (!document.fullscreenEnabled) document.getElementById('btn-fullscreen').style.display = 'none'; // iPhone
+
+        function reconnectNow() {
+            if (client) client.disconnect();   // the drop handler reconnects
+            else initConnection();
+        }
+
+        function formatSize(n) {
+            if (n < 1024) return n + ' B';
+            if (n < 1048576) return (n / 1024).toFixed(0) + ' KB';
+            if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+            return (n / 1073741824).toFixed(1) + ' GB';
+        }
+
+        // Downloads folder of the desktop: newest first, each with a download link
+        // ---- Files window ---------------------------------------------------------------
+        // The words of the Files panel's folder: '' (Downloads), 'Win' (Shared), 'Android' (Download)
+        const filesFolder = () => (DESKTOP.os === 'windows' ? 'Win' : DESKTOP.filesFolder === 'android' ? 'Android' : '');
+        let fdFiles = [];
+        const FD_DOWNLOAD_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>';
+        function openFiles() {
+            const d = document.getElementById('files-dialog');
+            d.dir = 'ltr';
+            if (!d.open) d.showModal();
+            document.getElementById('fd-search').value = '';
+            loadFileRows();
+        }
+        function closeFiles() { document.getElementById('files-dialog').close(); }
+        // "3 minutes ago", "yesterday", or the date
+        function fileAge(t) {
+            const s = Math.max(0, (Date.now() - new Date(t)) / 1000);
+            if (s < 60) return tr('ageNow');
+            if (s < 3600) return tr('ageMin', Math.floor(s / 60));
+            if (s < 86400) return tr('ageHour', Math.floor(s / 3600));
+            if (s < 172800) return tr('ageYesterday');
+            return new Date(t).toLocaleDateString('en-GB');
+        }
+        function loadFileRows() {
+            return fetch('/api/files' + filesQuery()).then(r => r.json()).then(res => {
+                // An Android computer still starting: a word for it, not "unavailable"
+                fdFiles = res.reason === 'android_starting' ? 'starting' : (res.files || []).sort((a, b) => new Date(b.mtime) - new Date(a.mtime));
+                renderFileRows();
+            }).catch(() => { fdFiles = null; renderFileRows(); });
+        }
+        function renderFileRows() {
+            const list = document.getElementById('fd-list');
+            const q = document.getElementById('fd-search').value.trim().toLowerCase();
+            list.replaceChildren();
+            const empty = (key) => { const li = document.createElement('li'); li.className = 'fd-empty'; li.textContent = tr(key); list.append(li); };
+            if (fdFiles === null) return empty('filesUnavailable');
+            if (fdFiles === 'starting') return empty('filesAndroidStarting');
+            if (!fdFiles.length) return empty('noFiles');
+            let shown = 0;
+            for (const f of fdFiles.slice(0, 300)) {
+                const li = document.createElement('li');
+                li.className = 'fd-row';
+                li.hidden = !!q && !f.name.toLowerCase().includes(q);
+                if (!li.hidden) shown++;
+                const ext = (/\.([a-z0-9]{1,4})$/i.exec(f.name) || [, ''])[1];
+                const icon = document.createElement('span'); icon.className = 'fd-icon'; icon.textContent = ext || '•'; icon.setAttribute('aria-hidden', 'true');
+                const text = document.createElement('div');
+                const name = document.createElement('div'); name.className = 'fd-name'; name.textContent = f.name; name.title = f.name;
+                name.onclick = () => name.classList.toggle('full');      // a tap shows the whole name (phones have no hover)
+                const meta = document.createElement('div'); meta.className = 'fd-meta'; meta.textContent = formatSize(f.size) + ' · ' + fileAge(f.mtime);
+                text.append(name, meta);
+                const a = document.createElement('a');
+                a.className = 'fd-get';
+                a.href = '/api/download/' + encodeURIComponent(f.name) + filesQuery();
+                a.setAttribute('download', f.name);
+                a.setAttribute('aria-label', tr('download', f.name));
+                a.innerHTML = FD_DOWNLOAD_ICON;
+                li.append(icon, text, a);
+                list.append(li);
+            }
+            if (q && !shown) empty('filesNoMatch');
+        }
+        // Upload with a progress bar (XHR: fetch cannot report upload progress)
+        function fdUpload(files) {
+            if (!files.length) return;
+            if (!mayUseDesktopData()) { viewerHint(); return; }
+            const form = new FormData();
+            for (const f of files) form.append('files', f);
+            const box = document.getElementById('fd-progress'), bar = document.getElementById('fd-bar'), text = document.getElementById('fd-progress-text');
+            box.hidden = false; bar.style.width = '0'; text.textContent = tr('uploading', files.length);
+            const x = new XMLHttpRequest();
+            x.open('POST', '/api/upload' + filesQuery());
+            x.upload.onprogress = (e) => { if (e.lengthComputable) bar.style.width = Math.round(100 * e.loaded / e.total) + '%'; };
+            x.onload = () => {
+                let ok = false, reason = null;
+                try { const r = JSON.parse(x.responseText); ok = x.status < 300 && r.success; reason = r.reason; } catch (e) {}
+                const why = reason === 'android_starting' ? 'filesAndroidStarting' : reason === 'android_restart' ? 'filesAndroidRestart' : 'uploadFailed';
+                text.textContent = ok ? tr('uploaded' + filesFolder(), files.length) : tr(why);
+                bar.style.width = ok ? '100%' : '0';
+                setTimeout(() => { box.hidden = true; }, ok ? 1500 : 4000);
+                loadFileRows(); refreshFiles();
+            };
+            x.onerror = () => { text.textContent = tr('uploadFailed'); setTimeout(() => { box.hidden = true; }, 4000); };
+            x.send(form);
+        }
+        // Files dropped on the window go up here (not through the page-wide drop handler)
+        (function () {
+            const d = document.getElementById('files-dialog');
+            d.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); d.classList.add('dragging'); });
+            d.addEventListener('dragleave', (e) => { if (e.target === d || !d.contains(e.relatedTarget)) d.classList.remove('dragging'); });
+            d.addEventListener('drop', (e) => {
+                e.preventDefault(); e.stopPropagation(); d.classList.remove('dragging');
+                if (e.dataTransfer && e.dataTransfer.files.length) fdUpload([...e.dataTransfer.files]);
+            });
+            d.addEventListener('click', (e) => { if (e.target === d) closeFiles(); });   // a click outside the box
+        })();
+
+        // The menu's files button shows how many there are
+        function refreshFiles() {
+            fetch('/api/files' + filesQuery()).then(r => r.json()).then(res => {
+                const n = (res.files || []).length;
+                document.getElementById('files-count').textContent = n ? '(' + n + ')' : '';
+            }).catch(() => { document.getElementById('files-count').textContent = ''; });
+        }
+
+        // Audio rides the RDP connection itself (guacd): speaker via RDPSND,
+        // mic via AUDIO_INPUT. Browsers keep the shared AudioContext suspended
+        // until a user gesture, so we resume it on the first click/touch.
+        let audioUnlocked = false;
+        let speakerMuted = false;
+        let speakerGain = null;
+
+        // Route all audio played to the speakers through one gain node, so the speaker can
+        // be muted without suspending the shared AudioContext (the mic recorder needs it).
+        function setupSpeakerGain(ctx) {
+            if (speakerGain) return;
+            speakerGain = ctx.createGain();
+            speakerGain.connect(ctx.destination);
+            applySpeakerGain();                      // muted already (guest, or not the active device)
+            const connect = AudioNode.prototype.connect;
+            AudioNode.prototype.connect = function(dest, ...rest) {
+                if (dest === ctx.destination && this !== speakerGain) dest = speakerGain;
+                return connect.call(this, dest, ...rest);
+            };
+        }
+
+        // Sound plays only on the user's active device (autoMuted on their others): the
+        // user's own switch (speakerMuted) is kept apart and applies again when it is active
+        let autoMuted = false;
+        function applySpeakerGain() {
+            if (speakerGain) speakerGain.gain.value = (speakerMuted || autoMuted) ? 0 : 1;
+        }
+
+        function updateAudioUi() {
+            const on = audioUnlocked && !speakerMuted && !autoMuted;
+            document.getElementById('sw-audio').setAttribute('aria-checked', String(on));
+            document.getElementById('q-sound').setAttribute('aria-pressed', String(on));
+            document.getElementById('audio-sub').innerText =
+                tr(!audioUnlocked ? 'audioLocked' : autoMuted ? 'mutedOtherDevice' : speakerMuted ? 'muted' : 'on');
+        }
+
+        function enableAudioDirect() {
+            const ctx = Guacamole.AudioContextFactory.getAudioContext();
+            if (!ctx) {
+                showToast(tr('noAudio'), '#ef4444', 3000);
+                return;
+            }
+            setupSpeakerGain(ctx);
+            ctx.resume().then(() => {
+                audioUnlocked = true;
+                updateAudioUi();
+            }).catch(e => console.warn('Audio resume failed:', e));
+        }
+
+        function toggleSpeaker() {
+            if (!audioUnlocked) { enableAudioDirect(); return; }
+            speakerMuted = !speakerMuted;
+            applySpeakerGain();
+            updateAudioUi();
+        }
+
+        function autoUnlockAudio() {
+            if (!audioUnlocked) {
+                enableAudioDirect();
+            }
+        }
+        window.addEventListener('click', autoUnlockAudio, { once: true });
+        window.addEventListener('touchstart', autoUnlockAudio, { once: true });
+
+        // ---- Microphone -------------------------------------------------------------
+        // guacd protocol (verified on the wire): the client offers an audio-input stream;
+        // guacd acks it "OK" when an app on the desktop opens the microphone and "CLOSED"
+        // when the app stops, and then drops that stream. The next recording needs a fresh
+        // stream, so after every CLOSED a new one is offered (the old code offered one per
+        // connection, so the mic worked only once). Capture runs only between OK and
+        // CLOSED and only while the user has the mic switched on. Off = stop capture and
+        // release the device at once, but keep the stream (ending a stream guacd still
+        // holds made it ack a dead stream). The user's choice is remembered per browser.
+        const MIC_RATE = 44100, MIC_CHANNELS = 2;
+        const MIC_MIMETYPE = 'audio/L16;rate=' + MIC_RATE + ',channels=' + MIC_CHANNELS;
+        let micOn = false;            // user's choice
+        let micStream = null;         // Guacamole output stream of the current connection
+        let micWriter = null;
+        let micRemoteOpen = false;    // a desktop app is listening (last ack was OK)
+        let micCapture = null;        // { media, source, node } while capturing
+        let micDenied = false;
+
+        // Stored choice: 'on' | 'off' | null (never chosen)
+        const micPref = () => { try { return localStorage.getItem('udesk.mic'); } catch (e) { return null; } };
+        const saveMicPref = (on) => { try { localStorage.setItem('udesk.mic', on ? 'on' : 'off'); } catch (e) {} };
+
+        function updateMicUi() {
+            const sub = tr(micDenied ? 'micDenied' : !micOn ? 'off' : micCapture ? 'micSending' : 'micReady');
+            document.getElementById('mic-sub').innerText = sub;
+            document.getElementById('sw-mic').setAttribute('aria-checked', String(micOn));
+        }
+
+        // Offer a stream (on connect and after every CLOSED); guacd answers when an app listens
+        function openMicStream() {
+            stopCapture();
+            micRemoteOpen = false;
+            const stream = client.createAudioStream(MIC_MIMETYPE);
+            const writer = new Guacamole.ArrayBufferWriter(stream);
+            micStream = stream;
+            micWriter = writer;
+            writer.onack = (status) => {
+                if (micStream !== stream) return;                 // stale connection
+                micRemoteOpen = !status.isError();
+                if (micRemoteOpen) { startCapture(); return; }
+                // CLOSED: guacd dropped this stream. Free it and offer a new one.
+                stopCapture();
+                micStream = null;
+                micWriter = null;
+                try { stream.sendEnd(); } catch (e) {}
+                const forClient = client;
+                setTimeout(() => { if (client && client === forClient && !micStream) openMicStream(); }, 200);
+            };
+        }
+
+        async function startCapture() {
+            // Only the user's active device listens (two microphones of one person = echo)
+            if (micCapture || !micOn || !micRemoteOpen || !micWriter || !amActiveDevice()) return;
+            const writer = micWriter;
+            let media;
+            try {
+                media = await navigator.mediaDevices.getUserMedia({ audio: true });
+            } catch (e) {
+                micOn = false; micDenied = true; saveMicPref(false); updateMicUi();
+                return;
+            }
+            // State may have changed while the permission prompt was open
+            if (micCapture || !micOn || !micRemoteOpen || writer !== micWriter) {
+                media.getTracks().forEach(t => t.stop());
+                return;
+            }
+            const ctx = Guacamole.AudioContextFactory.getAudioContext();
+            if (ctx.state === 'suspended') ctx.resume();
+            const source = ctx.createMediaStreamSource(media);
+            const node = ctx.createScriptProcessor(2048, MIC_CHANNELS, MIC_CHANNELS);
+            let carry = 0;                                         // resampler phase
+            node.onaudioprocess = (e) => {
+                const input = e.inputBuffer, len = input.length;
+                const ratio = input.sampleRate / MIC_RATE;         // e.g. 48000 -> 44100
+                const left = input.getChannelData(0);
+                const right = input.numberOfChannels > 1 ? input.getChannelData(1) : left;
+                const frames = Math.ceil((len - carry) / ratio);
+                const out = new Int16Array(frames * MIC_CHANNELS);
+                for (let i = 0; i < frames; i++) {
+                    const pos = carry + i * ratio, k = Math.floor(pos), f = pos - k, k1 = Math.min(k + 1, len - 1);
+                    const l = left[k] + (left[k1] - left[k]) * f, r = right[k] + (right[k1] - right[k]) * f;
+                    out[i * 2] = Math.max(-1, Math.min(1, l)) * 32767;
+                    out[i * 2 + 1] = Math.max(-1, Math.min(1, r)) * 32767;
+                }
+                carry = carry + frames * ratio - len;
+                writer.sendData(out.buffer);
+            };
+            source.connect(node);
+            node.connect(ctx.destination);                         // a ScriptProcessor only runs when connected
+            micCapture = { media, source, node };
+            updateMicUi();
+        }
+
+        function stopCapture() {
+            if (!micCapture) return;
+            micCapture.node.onaudioprocess = null;
+            micCapture.source.disconnect();
+            micCapture.node.disconnect();
+            micCapture.media.getTracks().forEach(t => t.stop());   // releases the device
+            micCapture = null;
+            updateMicUi();
+        }
+
+        async function toggleMicrophone() {
+            if (micOn) {
+                micOn = false;
+                saveMicPref(false);
+                stopCapture();
+                updateMicUi();
+                return;
+            }
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                document.getElementById('mic-sub').innerText = tr('unsupported');
+                return;
+            }
+            // Ask for permission now, inside the click, so the browser shows its prompt
+            try {
+                const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+                probe.getTracks().forEach(t => t.stop());
+            } catch (e) {
+                micDenied = true;
+                updateMicUi();
+                return;
+            }
+            micDenied = false;
+            micOn = true;
+            saveMicPref(true);
+            enableAudioDirect();          // capture runs on the shared AudioContext
+            if (client && !micStream) openMicStream();
+            startCapture();
+            updateMicUi();
+        }
+
+        // On connect: the mic comes on if the browser already grants it, unless the user
+        // switched it off explicitly (their 'off' wins). Never chosen + granted = on, as
+        // before the panel redesign.
+        async function restoreMicPreference() {
+            if (micOn || micPref() === 'off') return;
+            try {
+                const p = await navigator.permissions.query({ name: 'microphone' });
+                if (p.state === 'granted') { micOn = true; startCapture(); updateMicUi(); }
+            } catch (e) { /* no Permissions API for the mic (Firefox): wait for the switch */ }
+        }
+
+        // ---- Connection lifecycle ------------------------------------------------
+        // One live connection at a time. On a drop, the last frame stays on screen
+        // (dimmed) and a new connection is built underneath; it is swapped in only
+        // after it has drawn its first frame, so the page never flashes black.
+        // A hidden tab does not reconnect: two open tabs would keep stealing the
+        // single xrdp session from each other.
+        let reconnectTimer = null;
+        // First retry soon: the gateway keeps the desktop connection through a short drop,
+        // so rejoining is cheap. Then back off: 0.3s, 0.6s, 1.2s ... max 10s
+        const RECONNECT_FIRST = 300;
+        let reconnectDelay = RECONNECT_FIRST;
+        const RECONNECT_MAX = 10000;
+
+        const SUPPORTS_WEBP = (() => {
+            try { return document.createElement('canvas').toDataURL('image/webp').startsWith('data:image/webp'); }
+            catch (e) { return false; }
+        })();
+
+        // This tab's id: one device in the shared session. Tabs and devices of the same user
+        // all stay connected (they join the one desktop connection); control moves between
+        // them with "continue on this device" (web/share.js).
+        const TAB_ID = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now());
+        // A short name for this device, shown to the user's other devices and to the others
+        const DEVICE_NAME = (() => {
+            const ua = navigator.userAgent;
+            if (/iPhone/.test(ua)) return 'iPhone';
+            if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
+            if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Android' : 'Android tablet';
+            if (/Mac OS X/.test(ua)) return 'Mac';
+            if (/Windows/.test(ua)) return 'Windows';
+            if (/CrOS/.test(ua)) return 'Chromebook';
+            if (/Linux/.test(ua)) return 'Linux';
+            return 'Browser';
+        })();
+        // A share link (/{handle}/{session_id}): every connection names the session it came
+        // through, and the gateway applies that session's access (docs/SPEC.md 6)
+        const SESSION_ID = (/^\/[a-z0-9-]{3,32}\/([A-Za-z0-9_-]{16,32})\/?$/.exec(location.pathname) || [])[1] || null;
+        // A dashboard desktop (/d/{desktop_id}, docs/SPEC.md 8.2): every connection names it
+        const DESKTOP_ID = (/^\/d\/([A-Za-z0-9_-]{16,32})\/?$/.exec(location.pathname) || [])[1] || null;
+        // "&session=…&desktop=…" (prefix "udesk_" on the desktop connection's URL)
+        const placeParams = (prefix = '') => (SESSION_ID ? '&' + prefix + 'session=' + encodeURIComponent(SESSION_ID) : '')
+            + (DESKTOP_ID ? '&' + prefix + 'desktop=' + encodeURIComponent(DESKTOP_ID) : '');
+        // The Files panel's calls name the same room ("?session=…&desktop=…")
+        const filesQuery = () => placeParams().replace(/^&/, '?');
+        let yielded = false;                 // removed from the session: stop reconnecting
+        let linkSlow = false;                // the tunnel heard nothing for a while (slow link)
+        let homeWord = null;                 // why the home computer could not be reached last time
+        const access = accessState();        // once access ended, nothing shows over its word (home-connect.js)
+
+        // One full-page message (with at most one button): waiting for the owner, session
+        // ended, removed from the session
+        function showBlocking(msgKey, btnKey, action) {
+            document.getElementById('elsewhere-msg').textContent = tr(msgKey);
+            const btn = document.querySelector('#elsewhere button');
+            btn.hidden = !btnKey;
+            if (btnKey) { btn.textContent = tr(btnKey); btn.onclick = action; }
+            document.getElementById('elsewhere').classList.add('show');
+        }
+        function hideBlocking() { document.getElementById('elsewhere').classList.remove('show'); }
+
+        // ---- Sign-in keep-alive ---------------------------------------------------------
+        // The desktop runs over WebSockets, which never renew the USSO sign-in. Every minute,
+        // and as soon as the tab is visible again (phones pause timers in the background),
+        // ask the gateway: it renews the session before the access token expires. A 401
+        // means the session is gone: reloading goes through USSO's login and back here.
+        const KEEPALIVE_MS = 60000;
+        let signedIn = false;
+        // The desktop behind this gateway (desktop.js pageFeatures): its protocol and OS, and
+        // whether it offers VS Code, resize, sound and microphone (VNC: none of the last three)
+        let DESKTOP = { protocol: 'rdp', os: 'linux', code: true, resize: true, audio: true, mic: true, keyboard: 'layout', clipboard: 'unicode' };
+        function applyDesktopFeatures() {
+            document.getElementById('res-controls').hidden = !DESKTOP.resize;
+            document.getElementById('sb-audio').hidden = !DESKTOP.audio && !DESKTOP.mic;
+            document.getElementById('sb-computer-name').textContent = DESKTOP.name || '';
+            document.getElementById('q-sound').hidden = !DESKTOP.audio;
+            document.getElementById('sb-tools').hidden = !DESKTOP.code || !amOwner();
+            // The gateway says where VS Code opens: a dashboard computer's at its own address
+            // (/d/{id}/code/), in the workspace folder of the computer's own user. Without it:
+            // code-server's own start folder
+            document.getElementById('vscode-link').href = DESKTOP.codeUrl || '/code/';
+            if (DESKTOP.name) document.title = DESKTOP.name + ' · ' + tr('brandName');
+            // Windows: the Files panel's folder is "Shared" (\\host.lan\Data), not Downloads;
+            // Android: its Download folder (the gateway says filesFolder: 'android')
+            const where = filesFolder();
+            document.getElementById('fd-where').dataset.i18n = 'filesWhere' + where;
+            document.querySelectorAll('[data-i18n="drop"],[data-i18n="dropWin"],[data-i18n="dropAndroid"]').forEach(el => { el.dataset.i18n = 'drop' + where; });
+            applyLanguage();
+        }
+        // The page renews the USSO sign-in itself every 5 minutes (owner, 2026-11-01): a
+        // "no-cors" GET to USSO's refresh with its cookie; USSO is the same site, so its new
+        // cookies are stored. We never read the answer (USSO allows no CORS for this origin).
+        let USSO_URL = null, ussoAt = 0;
+        async function renewWithUsso(force) {
+            if (!USSO_URL || (!force && Date.now() - ussoAt < 5 * 60000)) return;
+            ussoAt = Date.now();
+            try { await fetch(USSO_URL + '/api/sso/v1/auth/refresh', { mode: 'no-cors', credentials: 'include', cache: 'no-store' }); }
+            catch (e) { /* offline: the next round tries again */ }
+        }
+        async function readSession() {
+            const r = await fetch('/api/session?' + placeParams().slice(1), { cache: 'no-store' });
+            const s = await r.json();
+            if (s && typeof s.isOwner === 'boolean') sessionIsOwner = s.isOwner;
+            return s;
+        }
+        async function keepSignInAlive() {
+            try {
+                await renewWithUsso(false);
+                let s = await readSession();
+                if (s.usso) USSO_URL = s.usso;
+                // Lost the sign-in: renew with USSO once more before going through the login
+                if (!s.user && signedIn) { await renewWithUsso(true); s = await readSession(); }
+                // A signed-out public viewer has no user and needs none; a page that had a
+                // user and lost it goes through the login again
+                const { user, desktop, links } = s;
+                if (desktop) { DESKTOP = desktop; applyDesktopFeatures(); buildSpecialKeys(); }
+                showLinks(links);
+                if (user) signedIn = true;
+                else if (signedIn) location.reload();
+            } catch (e) { /* offline: the next round tries again */ }
+        }
+        keepSignInAlive();
+        setInterval(keepSignInAlive, KEEPALIVE_MS);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) keepSignInAlive(); });
+
+        // ---- Shared desktop -----------------------------------------------------------
+        // The gateway decides who owns, who edits and who views (web/share.js); this page
+        // shows it over the presence WebSocket, draws the others' cursors and sends this
+        // page's own pointer (desktop pixels, so it lands on the same spot on every screen).
+        // Before the first presence state, the page behaves as before (single user).
+        let share = null;                  // { you, owner, editor, request, participants, ownerOnline }
+        // A guest's page (RC-share r5.1 2.3, 10): opened through a share link by someone the gateway does not call an
+        // owner (/api/session isOwner). Until /api/session answers, a share-link page counts as a guest's. Its screen
+        // starts only after presence confirms it (the first presence state), never on the 2.5 s fallback.
+        let sessionIsOwner = null;
+        const isGuestPage = () => !!SESSION_ID && sessionIsOwner !== true;
+        let screenAfterPresence = false;   // the screen waits for the first presence state
+        let screenHandle = null;           // the screen/1 viewer's handle (closed on removal; told of control changes)
+        let screenStarting = false;        // its scripts are loading
+        // Access ended (presence removed or refused): the viewer closes, whatever stage it is at; a start still
+        // loading its scripts sees shareRemoved and stops
+        function closeScreen() {
+            screenAfterPresence = false;
+            const h = screenHandle;
+            screenHandle = null;
+            if (h && typeof h.close === 'function') { try { h.close(); } catch (e) { /* closed */ } }
+        }
+        let presenceWs = null, presenceDelay = 1000, shareRemoved = false;
+        let waitingForOwner = false, shareStart = null, guestAudioSet = false, lentToMe = false;
+        const cursorsByPid = new Map();    // pid -> { el, x, y, at }
+        const CURSOR_IDLE_MS = 10000;      // a pointer that did not move for 10 s disappears
+
+        const shareMe = () => share && share.participants.find(p => p.id === share.you);
+        const shareName = (pid) => ((share && share.participants.find(p => p.id === pid)) || {}).name || '';
+        const amOwner = () => !share || !!(shareMe() && shareMe().isOwner);
+        // On the shared screen only what the session says: its editor, or nobody (RC-share r5.1 2.6). Elsewhere (the setting
+        // off, a home computer) as before: an owner from the list when there is no editor
+        const editorOf = (s) => (DESKTOP.sharedScreen ? (s && s.editor) || null : s && (s.editor || (s.participants.find(p => p.isOwner) || {}).id));
+        const amEditor = () => !share || editorOf(share) === share.you;
+        const mayUseDesktopData = () => amOwner() || amEditor();
+        // Someone else is here (signed-in people, or signed-out viewers of a public link)
+        const isShared = () => !!share && (share.participants.length + (share.anonymous || 0)) > 1;
+        // This page's level in the session (docs/SPEC.md 6.2); a signed-out viewer is not
+        // listed and is VIEW. Before the first state: as before (the owner's own page).
+        const LEVEL = { view: 10, point: 20, edit: 30, manage: 40, owner: 100 };
+        const myLevel = () => (!share ? LEVEL.owner : (shareMe() ? shareMe().level : LEVEL.view));
+        // Devices: a user's devices share `user`; the active one plays sound (and, for the
+        // owner, sizes the desktop). Signed-out viewers are single devices and always active.
+        const participant = (pid) => share && share.participants.find(p => p.id === pid);
+        const myDevices = () => (shareMe() ? share.participants.filter(p => p.user === shareMe().user) : []);
+        const amActiveDevice = () => !shareMe() || shareMe().active;
+        const amSizer = () => amOwner() && amActiveDevice();
+        // Control is on another of my own devices (then "continue here" moves it, no asking)
+        const editorIsMyOtherDevice = () => {
+            const e = participant(editorOf(share));
+            return !!e && !!shareMe() && e.user === shareMe().user && e.id !== share.you;
+        };
+        const deviceLabel = (p) => p.device || tr('otherDevice');
+
+        function connectPresence() {
+            if (shareRemoved) return;
+            const ws = new WebSocket((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host
+                + '/presence?tab=' + encodeURIComponent(TAB_ID) + placeParams()
+                + '&device=' + encodeURIComponent(DEVICE_NAME));
+            presenceWs = ws;
+            ws.onopen = () => { presenceDelay = 1000; };
+            ws.onmessage = (e) => {
+                let m;
+                try { m = JSON.parse(e.data); } catch (err) { return; }
+                onPresence(m);
+            };
+            ws.onclose = () => {
+                if (presenceWs !== ws) return;
+                presenceWs = null;
+                if (shareRemoved) return;
+                setTimeout(connectPresence, presenceDelay);
+                presenceDelay = Math.min(presenceDelay * 2, 10000);
+            };
+        }
+        const presenceSend = (m) => { if (presenceWs && presenceWs.readyState === 1) presenceWs.send(JSON.stringify(m)); };
+        setInterval(() => presenceSend({ t: 'ping' }), 15000);
+
+        function onPresence(m) {
+            if (m.t === 'state') {
+                const before = share;
+                // A guest of a running lending (Lend) opens the computer itself: no waiting for the owner
+                if (typeof m.lent === 'boolean') lentToMe = m.lent;
+                share = m;
+                onShareState(before);
+            } else if (m.t === 'move') {
+                moveRemoteCursor(m.id, m.x, m.y);
+            } else if (m.t === 'removed') {
+                onShareRemoved(m.reason, m.cause);
+            } else if (m.t === 'refused') {
+                shareRemoved = true;
+                yielded = true;
+                access.end(m.reason);
+                if (DESKTOP.sharedScreen) closeScreen();
+                if (client) client.disconnect();
+                showBlocking(m.reason === 'full' ? 'shareFull' : 'shareEnded', 'rejoin', () => location.reload());
+            } else if (m.t === 'error') {
+                console.warn('Shared desktop:', m.op, m.reason);
+            }
+        }
+
+        function onShareState(before) {
+            // First state: now the page knows whether it may open the desktop
+            if (shareStart) { const start = shareStart; shareStart = null; start(); }
+            // A guest's screen that waited for presence: now, unless the owner is away and it is not lent
+            if (screenAfterPresence) {
+                screenAfterPresence = false;
+                if (!amOwner() && !share.ownerOnline && !lentToMe) { waitingForOwner = true; showBlocking('waitOwner'); }
+                else startOwnScreen();
+            }
+            if (!amOwner()) {
+                if (!guestAudioSet) {               // guests start muted (plan default)
+                    guestAudioSet = true;
+                    speakerMuted = true;
+                    applySpeakerGain();
+                    updateAudioUi();
+                }
+                if (waitingForOwner && share.ownerOnline) {
+                    waitingForOwner = false;
+                    hideBlocking();
+                    reconnectDelay = RECONNECT_FIRST;
+                    initConnection();
+                }
+            }
+            // the shared screen: the grant of control this state belongs to goes to the viewer first (round 7)
+            if (screenHandle && DESKTOP.sharedScreen && typeof share.epoch === 'number') screenHandle.setEpoch(share.epoch);
+            const wasEditor = before ? editorOf(before) === before.you : amEditor();
+            const isEditorNow = amEditor();
+            // the first state after a start on the fallback (the page acted as the editor until now): if another tab holds
+            // control, the shared screen's viewer forgets what this page held (the Guacamole path is unchanged)
+            if (!before && !isEditorNow && screenHandle && DESKTOP.sharedScreen) screenHandle.controlChanged();
+            if (before && wasEditor !== isEditorNow) {
+                if (localKeyboard) localKeyboard.reset();   // nothing stays "pressed" here
+                // the screen/1 viewer forgets its held input too, on the shared screen only (the gateway released it there)
+                if (screenHandle && DESKTOP.sharedScreen) screenHandle.controlChanged();
+                const nowEditor = editorOf(share);
+                const lost = !nowEditor && DESKTOP.sharedScreen ? tr('controlNobody')
+                    : editorIsMyOtherDevice() ? tr('controlToDevice', deviceLabel(participant(nowEditor)))
+                        : tr('controlLost', shareName(nowEditor));
+                showToast(isEditorNow ? tr('controlGiven') : lost, isEditorNow ? '#22c55e' : '#38bdf8', 2500);
+            }
+            applyActiveDevice(before);
+            if (before && before.request && before.request.from === share.you && !share.request && !isEditorNow) {
+                showToast(tr('requestEnded'), '#f59e0b', 2500);
+            }
+            for (const pid of [...cursorsByPid.keys()]) {
+                if (!share.participants.some(p => p.id === pid)) { cursorsByPid.get(pid).el.remove(); cursorsByPid.delete(pid); }
+            }
+            renderShare();
+        }
+
+        // This device became (or stopped being) its user's active device, or the owner changed
+        // the resolution: sound, microphone and the desktop's size follow
+        let lastSizer = null;
+        function applyActiveDevice(before) {
+            // Sound and microphone only on the active device: no echo, no double sound
+            const otherIsActive = !amActiveDevice();
+            if (otherIsActive !== autoMuted) {
+                autoMuted = otherIsActive;
+                applySpeakerGain();
+                updateAudioUi();
+                if (otherIsActive) stopCapture(); else startCapture();
+            }
+            if (!amOwner()) return;
+            // The owner's resolution choice is one for all of their devices
+            if (share.resolution === null) {
+                presenceSend({ t: 'resolution', value: resPref === 'custom' ? customRes : resPref === 'auto' ? 'auto' : resPref });
+            } else {
+                adoptResolution(share.resolution);
+            }
+            // Became the device that sizes the desktop: its size (window, or the fixed one) now
+            const sizer = amSizer();
+            if (sizer && (lastSizer === false || (before && before.resolution !== share.resolution)) && client) {
+                zoom = 1;
+                client.sendSize(...remoteSize());
+                applyView();
+            }
+            lastSizer = sizer;
+        }
+
+        // 'auto' or 'WxH' from the gateway -> this page's resolution choice (no echo back)
+        function adoptResolution(value) {
+            let pref = value;
+            if (value !== 'auto' && !RES_CHOICES.includes(value)) {
+                pref = 'custom';
+                customRes = value;
+                savePref('udesk.res.custom', value);
+            }
+            if (pref === resPref && (pref !== 'custom' || customRes === value)) return;
+            resPref = pref;
+            savePref('udesk.res', pref);
+            if (document.getElementById('sidebar').classList.contains('open')) renderResOptions();
+        }
+
+        // A home computer that cannot be reached: its word in the status and a toast; the
+        // page keeps trying (Offline and Paused end by themselves)
+        // The computer's state as the gateway said it (home-connect.js homeView): kept on the page
+        // while the page tries again by itself; the picture of a screen that is gone goes too
+        function showHomeWord(key) {
+            if (!access.say(key)) return;
+            homeWord = key;
+            const v = homeView(key, { os: DESKTOP.homeOs });
+            const pill = document.getElementById('conn-pill');
+            pill.dataset.state = v.state;
+            const text = document.getElementById('conn-text');
+            text.dataset.i18n = key;
+            text.innerText = tr(key);
+            const displayElem = document.getElementById('display');
+            displayElem.classList.remove('reconnecting');
+            [...displayElem.children].forEach(el => el.remove());
+            document.getElementById('toast').classList.remove('show');
+            showBlocking(key);
+            if (v.note) document.getElementById('elsewhere-msg').textContent = tr(key) + ' ' + v.note;
+        }
+        // Removed: nothing to try again; the panel is where to go
+        function stopForHome(key) {
+            yielded = true;
+            access.end(key);
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+            setConnectionState('offline');
+            document.getElementById('toast').classList.remove('show');
+            showBlocking(key);
+        }
+
+        function onShareRemoved(reason, cause) {
+            shareRemoved = true;
+            yielded = true;
+            access.end(reason);
+            if (DESKTOP.sharedScreen) closeScreen();
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+            if (client) client.disconnect();
+            setConnectionState('offline');
+            // removed: a home computer removed in the panel (server.js closeRoom 'removed')
+            // cause: why the session ended (share.js end); only the owner leaving says so
+            const msg = { kicked: 'shareKicked', revoked: 'shareRevoked', removed: 'home_revoked' }[reason]
+                || (cause === 'owner-left' ? 'shareOwnerLeft' : 'shareEnded');
+            // a removed computer, or access that ended, has nothing to join again
+            showBlocking(msg, reason === 'removed' || reason === 'revoked' ? null : 'rejoin', () => location.reload());
+        }
+
+        // A participant's role word: owner, in control, or their level in the session
+        function roleText(p, editor) {
+            if (p.id === editor) return tr('roleEditor');
+            if (p.isOwner) return tr('roleOwner');
+            return tr(p.level >= LEVEL.edit ? 'roleEdit' : p.level >= LEVEL.point ? 'rolePoint' : 'roleViewer');
+        }
+
+        function renderShare() {
+            const shared = isShared();
+            const editor = editorOf(share);
+            // People bar (only when someone else is here)
+            const bar = document.getElementById('share-bar');
+            bar.classList.toggle('show', shared);
+            document.body.classList.toggle('shared', shared);
+            if (shared) {
+                // One avatar per person; a person on several devices gets a small count
+                const people = new Map();
+                for (const p of share.participants) {
+                    if (!people.has(p.user)) people.set(p.user, []);
+                    people.get(p.user).push(p);
+                }
+                const avatars = [...people.values()].map(devices => {
+                    const p = devices.find(d => d.id === editor) || devices.find(d => d.active) || devices[0];
+                    const av = document.createElement('span');
+                    av.className = 'share-av' + (devices.some(d => d.id === editor) ? ' editor' : '') + (devices.some(d => d.online) ? '' : ' offline');
+                    av.style.background = p.color;
+                    av.textContent = Array.from(p.name.trim())[0] || '?';
+                    if (devices.length > 1) av.dataset.devices = devices.length;
+                    av.title = p.name + (devices.some(d => d.id === share.you) ? ' ' + tr('you') : '') + ' · ' + roleText(p, editor)
+                        + (devices.length > 1 ? ' · ' + devices.map(d => deviceLabel(d) + (d.id === editor ? ' ✎' : '')).join(', ') : '');
+                    return av;
+                });
+                if (share.anonymous) {                   // signed-out viewers: a count only
+                    const n = document.createElement('span');
+                    n.className = 'share-av share-count';
+                    n.textContent = '+' + share.anonymous;
+                    n.title = tr('anonViewers', share.anonymous);
+                    avatars.push(n);
+                }
+                document.getElementById('share-people').replaceChildren(...avatars);
+                const mine = share.request && share.request.from === share.you;
+                const onMyOther = editorIsMyOtherDevice();
+                const status = !share.ownerOnline ? tr('ownerAway')
+                    : amEditor() ? tr('youEdit')
+                    : onMyOther ? tr('controlOnDevice', deviceLabel(participant(editor)))
+                    : mine ? tr('waitingAnswer')
+                    : share.editorIdle ? tr('editorIdle', shareName(editor)) : tr('editorIs', shareName(editor));
+                document.getElementById('share-status').textContent = status;
+                const btn = document.getElementById('share-action');
+                let action = null;
+                if (amEditor()) action = amOwner() ? null : ['giveBack', 'release'];
+                // my own device: no asking; only a tab that may control itself (share.js continueHere refuses a VIEW tab)
+                else if (onMyOther && myLevel() >= LEVEL.edit) action = ['continueHere', 'here'];
+                else if (amOwner()) action = ['takeBack', 'take'];
+                // the device in control is idle or gone: take it without asking (share.js idleMs)
+                else if (myLevel() >= LEVEL.edit && share.editorIdle) action = ['takeIdle', 'request'];
+                else if (myLevel() >= LEVEL.edit) action = mine ? ['cancelRequest', 'cancel'] : ['askControl', 'request'];
+                btn.hidden = !action;
+                if (action) {
+                    btn.textContent = tr(action[0]);
+                    btn.onclick = () => presenceSend({ t: action[1] });
+                    // Someone else is already asking: wait for that answer first
+                    btn.disabled = action[0] === 'askControl' && !!share.request;
+                }
+            }
+            // Request prompt, for every device of the user in control (the owner's phone too)
+            const req = share && share.request;
+            const ask = !!req && (amEditor() || editorIsMyOtherDevice()) && req.from !== share.you;
+            const prompt = document.getElementById('share-prompt');
+            prompt.classList.toggle('show', ask);
+            if (ask) document.getElementById('share-prompt-msg').textContent = tr('wantsControl', shareName(req.from));
+            // Panel: people (owner can remove guests), owner-only tools, files
+            document.getElementById('sb-share').hidden = !shared;
+            if (shared) {
+                document.getElementById('share-list').replaceChildren(...share.participants.map(p => {
+                    const li = document.createElement('li');
+                    const dot = document.createElement('span');
+                    dot.className = 'share-av'; dot.style.background = p.color; dot.textContent = Array.from(p.name.trim())[0] || '?';
+                    const name = document.createElement('span');
+                    name.className = 'f-name';
+                    name.textContent = p.name + (p.device ? ' · ' + p.device : '') + (p.id === share.you ? ' ' + tr('thisDevice') : '');
+                    const role = document.createElement('span');
+                    role.className = 'f-size';
+                    role.textContent = roleText(p, editor) + (p.online ? '' : ' · ' + tr('offline'));
+                    li.append(dot, name, role);
+                    if (amOwner() && !p.isOwner) {
+                        const kick = document.createElement('button');
+                        kick.className = 'icon-btn'; kick.textContent = '×';
+                        kick.setAttribute('aria-label', tr('removeGuest', p.name));
+                        kick.onclick = () => presenceSend({ t: 'kick', id: p.id });
+                        li.append(kick);
+                    }
+                    return li;
+                }));
+            }
+            document.getElementById('sb-tools').hidden = !amOwner() || !DESKTOP.code;
+            // An Android computer of before: the section stays, with what to do instead of the button
+            const filesOff = DESKTOP.filesOff === 'android_restart';
+            document.getElementById('sb-files').hidden = !mayUseDesktopData() || (DESKTOP.files === false && !filesOff);
+            document.getElementById('open-files').hidden = filesOff;
+            document.getElementById('files-off').hidden = !filesOff;
+            document.getElementById('sb-sharing').hidden = !amOwner();
+            renderResOptions();
+            placeRemoteCursors();
+        }
+
+        function answerRequest(accept) {
+            presenceSend({ t: 'answer', accept });
+            document.getElementById('share-prompt').classList.remove('show');
+        }
+
+        // ---- Cursors of the others ------------------------------------------------------
+        function remoteCursor(pid) {
+            let c = cursorsByPid.get(pid);
+            if (!c) {
+                const el = document.createElement('div');
+                el.className = 'rcursor idle';
+                el.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 1.5 15 8.5 9 10 6 16.5Z" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/></svg><span></span>';
+                document.getElementById('cursors').append(el);
+                c = { el, x: 0, y: 0, at: 0 };
+                cursorsByPid.set(pid, c);
+            }
+            return c;
+        }
+
+        function moveRemoteCursor(pid, x, y) {
+            if (!share || pid === share.you) return;
+            const c = remoteCursor(pid);
+            c.x = x; c.y = y; c.at = Date.now();
+            c.el.classList.remove('idle');
+            placeRemoteCursor(pid, c);
+        }
+
+        function placeRemoteCursor(pid, c) {
+            const p = share && share.participants.find(q => q.id === pid);
+            if (!p) return;
+            c.el.querySelector('path').setAttribute('fill', p.color);
+            const label = c.el.querySelector('span');
+            label.style.background = p.color;
+            // The device too, when that person is here on more than one
+            const several = share.participants.filter(q => q.user === p.user).length > 1;
+            label.textContent = p.name + (several ? ' · ' + deviceLabel(p) : '') + (editorOf(share) === pid ? ' ✎' : '');
+            c.el.style.transform = 'translate(' + (panX + c.x * viewScale) + 'px, ' + (panY + c.y * viewScale) + 'px)';
+        }
+        const placeRemoteCursors = () => cursorsByPid.forEach((c, pid) => placeRemoteCursor(pid, c));
+
+        setInterval(() => {
+            const cutoff = Date.now() - CURSOR_IDLE_MS;
+            cursorsByPid.forEach(c => { if (c.at < cutoff) c.el.classList.add('idle'); });
+        }, 1000);
+
+        // This page's pointer, in desktop pixels, at most 20 times a second
+        let lastPresenceMove = 0;
+        function sendPresenceMove(x, y) {
+            if (!isShared() || myLevel() < LEVEL.point) return;     // VIEW: no cursor for the others
+            const now = Date.now();
+            if (now - lastPresenceMove < 50) return;
+            lastPresenceMove = now;
+            presenceSend({ t: 'move', x: Math.round(x), y: Math.round(y) });
+        }
+
+        let lastViewerHint = 0;
+        function viewerHint() {
+            if (Date.now() - lastViewerHint < 4000) return;
+            lastViewerHint = Date.now();
+            const may = myLevel() >= LEVEL.edit;
+            // control is idle or gone (share.js idleMs): the first click or key takes it, no button needed
+            if (may && share && share.editorIdle) { presenceSend({ t: 'request' }); return; }
+            showToast(tr(!may ? 'viewOnlyHint' : 'viewerHint'), '#f59e0b', 2500);
+        }
+
+        // ---- Sharing (owner): the session behind a share link and who may use it ---------
+        // REST: /api/sessions (web/server.js). The owner works on their own desktop at /;
+        // the share panel manages their newest open session.
+        let ownSession = null;
+        const api = async (method, url, body) => {
+            const r = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+            return data;
+        };
+
+        async function loadOwnSession() {
+            if (!amOwner()) return;
+            try {
+                const { owned } = await api('GET', '/api/sessions');
+                ownSession = owned.find(s => !s.closed_at && (s.desktop || null) === DESKTOP_ID) || null;   // this desktop's
+            } catch (e) { ownSession = null; }
+            renderSharing();
+        }
+
+        async function sharingDo(fn) {
+            try { ownSession = await fn(); }
+            catch (e) { showToast(tr('shareFailed') + ' · ' + e.message, '#ef4444', 3000); }
+            renderSharing();
+        }
+        const createShare = () => sharingDo(() => api('POST', '/api/sessions', DESKTOP_ID ? { desktop: DESKTOP_ID } : {}));
+        const closeShare = () => sharingDo(() => api('POST', '/api/sessions/' + ownSession.uid + '/close').then(() => null));
+        const setPublic = (on) => sharingDo(() => api('PATCH', '/api/sessions/' + ownSession.uid, { public_permission: on ? 'view' : 'none' }));
+        const setPerson = (userId, level) => sharingDo(() => api('PUT', '/api/sessions/' + ownSession.uid + '/permissions', { user_id: userId, level }));
+
+        function addPerson() {
+            const input = document.getElementById('share-user');
+            const id = input.value.trim();
+            if (!id) return input.focus();
+            setPerson(id, document.getElementById('share-level').value);
+            input.value = '';
+        }
+
+        function copyShareLink() {
+            const link = document.getElementById('share-link');
+            const done = () => showToast(tr('linkCopied'), '#22c55e', 2000);
+            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(link.value).then(done).catch(() => { link.select(); });
+            else { link.select(); document.execCommand('copy') && done(); }
+        }
+
+        const levelSelect = (value, onchange) => {
+            const sel = document.createElement('select');
+            sel.className = 'select level-select';
+            for (const l of ['view', 'point', 'edit', 'manage']) sel.append(new Option(tr('lvl_' + l), l, false, l === value));
+            sel.onchange = () => onchange(sel.value);
+            return sel;
+        };
+
+        function renderSharing() {
+            const s = ownSession;
+            document.getElementById('share-none').hidden = !!s;
+            document.getElementById('share-open').hidden = !s;
+            if (!s) return;
+            document.getElementById('share-link').value = location.origin + s.url;
+            document.getElementById('sw-public').setAttribute('aria-checked', String(s.public_permission === 'view'));
+            document.getElementById('share-acl').replaceChildren(...(s.permissions || []).map(e => {
+                const li = document.createElement('li');
+                const id = document.createElement('span');
+                id.className = 'f-name'; id.dir = 'ltr'; id.textContent = e.user_id; id.title = e.user_id;
+                // A name, when the person is here right now
+                const here = share && share.participants.find(p => p.id.startsWith(e.user_id + ':'));
+                if (here) id.textContent = here.name;
+                const del = document.createElement('button');
+                del.className = 'icon-btn'; del.textContent = '×';
+                del.setAttribute('aria-label', tr('removeGuest', here ? here.name : e.user_id));
+                del.onclick = () => setPerson(e.user_id, 'none');
+                li.append(id, levelSelect(e.level, (v) => setPerson(e.user_id, v)), del);
+                return li;
+            }));
+        }
+
+        // Start: presence first, so a guest never knocks while the owner is away. If the
+        // presence channel is slow or down, connect as before after a short wait.
+        function startShare() {
+            let started = false;
+            const start = () => {
+                if (started) return;
+                started = true;
+                if (share && !amOwner() && !share.ownerOnline && !lentToMe) {
+                    waitingForOwner = true;
+                    showBlocking('waitOwner');
+                    return;
+                }
+                initConnection();
+            };
+            shareStart = start;
+            connectPresence();
+            setTimeout(start, 2500);
+        }
+
+        function scheduleReconnect() {
+            if (reconnectTimer || yielded) return;     // already scheduled: never open two
+            if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
+            // the last state the gateway said (Offline, Paused…) stays until a new word or the
+            // first picture: a try that fails for no stated reason tries again quietly under it
+            if (!homeWord) {
+                document.getElementById('display').classList.add('reconnecting');
+                setConnectionState('reconnecting');
+                showToast(tr('reconnecting'), '#f59e0b', 60000);
+            }
+            const go = async () => {
+                reconnectTimer = null;
+                if (yielded) return;
+                // A guest cannot open the desktop: wait until the owner is back
+                if (share && !amOwner() && !share.ownerOnline && !lentToMe) {
+                    waitingForOwner = true;
+                    showBlocking('waitOwner');
+                    return;
+                }
+                if (document.hidden) {
+                    document.addEventListener('visibilitychange', function onVisible() {
+                        if (document.hidden) return;
+                        document.removeEventListener('visibilitychange', onVisible);
+                        scheduleReconnect();
+                    });
+                    return;
+                }
+                initConnection();
+            };
+            reconnectTimer = setTimeout(go, reconnectDelay);
+            reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX);
+        }
+
+        // ---- [R4 hook: screen/1] ----------------------------------------------------------
+        // When the gateway says a computer is shown with our own viewer (DESKTOP.viewer ===
+        // 'screen/1' in /api/session, R3's featuresOf), the picture comes from the gateway's
+        // /media WebSocket through web/public/screen-viewer.js instead of the Guacamole
+        // connection. Every other computer keeps the old path. Remove this block with the
+        // viewer's last fallback.
+        function startOwnScreen() {
+            if (DESKTOP.sharedScreen && (screenHandle || screenStarting)) return;   // one viewer per page (the shared screen)
+            // on the shared screen a guest's page starts its screen only once presence has confirmed it (RC-share r5.1 2.3);
+            // elsewhere the start is as before phase 3
+            if (DESKTOP.sharedScreen && isGuestPage() && !share) { screenAfterPresence = true; return; }
+            screenStarting = true;
+            const load = (src) => new Promise((ok, no) => {
+                const s = document.createElement('script');
+                s.src = src; s.onload = ok; s.onerror = no;
+                document.head.appendChild(s);
+            });
+            // The viewer has its own Keyboard, touch mode and Fit screen buttons: the Guacamole ones would do nothing here
+            document.querySelectorAll('.mobile-fab .fab-btn:not(:first-child)').forEach(b => { b.style.display = 'none'; });
+            const status = document.createElement('div');
+            status.style.cssText = 'position:fixed;left:8px;top:8px;z-index:5;padding:4px 8px;border-radius:6px;background:rgba(15,23,42,.8);color:#eee';
+            document.body.appendChild(status);
+            const [reqW, reqH] = remoteSize();
+            const pathEl = document.createElement('div');
+            pathEl.style.cssText = 'position:fixed;left:8px;top:40px;z-index:5;padding:2px 8px;border-radius:6px;background:rgba(15,23,42,.8);color:#eee;font-size:12px';
+            document.body.appendChild(pathEl);
+            // the page's token (sealed for this computer, as the Guacamole path asks for it); a fresh one per call
+            const pageToken = () => fetch('/api/token?w=' + reqW + '&h=' + reqH + '&tab=' + encodeURIComponent(TAB_ID) + placeParams())
+                .then(res => { if (res.status === 401) { location.reload(); throw new Error('login required'); } return res.json(); })
+                .then(data => { if (!data || !data.token) throw new Error('no connection token'); return data.token; });
+            const mediaBase = () => (window.location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host;
+            Promise.all([load('/screen-framing.js'), load('/screen-input.js'), load('/screen-direct.js'), load('/screen-touch.js')])
+                .then(() => load('/screen-viewer.js'))
+                .then(() => { if (shareRemoved && DESKTOP.sharedScreen) throw new Error('access ended'); return pageToken(); })
+                .then(token => {
+                    const url = ScreenViewer.mediaUrl({ base: mediaBase(), token, tab: TAB_ID, desktop: DESKTOP_ID, session: SESSION_ID, request: homeRequestId() });
+                    // the fallback after the direct path: a new token and a new request id, resume (7.8)
+                    const reopen = (resume) => pageToken().then(t => ScreenViewer.mediaUrl({ base: mediaBase(), token: t, tab: TAB_ID, desktop: DESKTOP_ID, session: SESSION_ID, request: homeRequestId(), resume }));
+                    if (shareRemoved && DESKTOP.sharedScreen) return;
+                    // mayInput: on the shared screen only the page in control sends input (the gateway releases what a page
+                    // held when control moves). Elsewhere (the setting off, a home computer) no hook: input as before phase 3
+                    screenHandle = ScreenViewer.start({ url, stage: document.getElementById('display'), status, keep: { url: '/api/home/media/keep', desktop: DESKTOP_ID }, reopen, pathEl, os: DESKTOP.homeOs, mayInput: DESKTOP.sharedScreen ? () => amEditor() : null });
+                    if (share && DESKTOP.sharedScreen && typeof share.epoch === 'number') screenHandle.setEpoch(share.epoch);
+                })
+                .catch(() => { if (!(shareRemoved && DESKTOP.sharedScreen)) status.textContent = 'The screen page could not load its viewer. Reload the page.'; });
+        }
+        // ---- [end R4 hook] ----------------------------------------------------------------------------------------------------------------------------
+
+        // The viewer is the gateway's choice (desktop.viewer): when the page has not read the session
+        // yet, it reads it first (once), so the choice is never taken from the default settings
+        let viewerAsked = false;
+        function initConnection() {
+            if (!DESKTOP.viewer && !viewerAsked) {
+                viewerAsked = true;
+                readSession().then(s => { if (s.desktop) { DESKTOP = s.desktop; applyDesktopFeatures(); } }).catch(() => {}).then(() => initConnection());
+                return;
+            }
+            if (DESKTOP.viewer === 'screen/1') return startOwnScreen();   // [R4 hook]
+            const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const oldClient = client;
+            const newTunnel = new Guacamole.WebSocketTunnel(wsProto + '//' + window.location.host);
+            // Nothing is sent before the socket is open (tunnel-guard.js)
+            guardTunnelSend(newTunnel);
+            // The gateway answers the tunnel's ping every 500 ms, so silence means the link
+            // itself is gone, not a quiet desktop. Ride out stalls up to 15 s (slow and
+            // unsteady networks); reconnect after that.
+            newTunnel.receiveTimeout = 15000;
+            const c = new Guacamole.Client(newTunnel);
+            let home = false;                // a home computer (the token's answer says so)
+            const displayElem = document.getElementById('display');
+            // Fitted and placed as soon as it knows its size; it stays hidden until swapped in
+            c.getDisplay().onresize = () => {
+                applyView(c.getDisplay());
+                if (c === client) updateStats();
+            };
+            const newDisplay = c.getDisplay().getElement();
+            newDisplay.classList.add('pending');   // hidden until its first frame
+            displayElem.appendChild(newDisplay);
+            // (a home computer that could not be reached keeps its word on screen while retrying)
+            if (!oldClient && !homeWord) showToast(tr('connecting'), '#38bdf8', 10000);
+
+            // Swap in the new connection once it has painted a frame
+            let swapped = false;
+            c.onsync = function() {
+                if (swapped) return;
+                if (!access.firstFrame()) { try { c.disconnect(); } catch (e) {} newDisplay.remove(); return; }
+                swapped = true;
+                // Make the new connection current first: closing the old one fires its
+                // drop handler, which must not see itself as the live connection
+                client = c;
+                tunnel = newTunnel;
+                if (oldClient) { try { oldClient.disconnect(); } catch (e) {} }
+                [...displayElem.children].forEach(el => { if (el !== newDisplay) el.remove(); });
+                newDisplay.classList.remove('pending');
+                displayElem.classList.remove('reconnecting');
+                client = c;
+                tunnel = newTunnel;
+                reconnectDelay = RECONNECT_FIRST;
+                // Woken: from now on ride out stalls up to 15 s, as for any computer
+                newTunnel.receiveTimeout = 15000;
+                homeWord = null;
+                hideBlocking();
+                showToast(tr('connected'), '#22c55e', 1500);
+                setConnectionState('connected');
+                applyView();
+                openMicStream();             // the old connection's stream is gone
+                restoreMicPreference();
+                if (!pingInterval) {
+                    pingInterval = setInterval(() => {
+                        // guacamole-lite expects 'nop' to refresh activity (10s timeout)
+                        if (tunnel && tunnel.sendMessage) tunnel.sendMessage('nop');
+                    }, 2000);
+                }
+                // Match the remote size to the window again (it may have changed while offline)
+                if (amSizer()) c.sendSize(...remoteSize());
+                applyPointerMode();
+            };
+
+            const onDrop = (why) => {
+                console.warn('Connection dropped:', why);
+                if (!access.dropped()) { if (!swapped) newDisplay.remove(); return; }
+                if (!swapped) newDisplay.remove();
+                // A home computer that cannot be reached: the gateway's word (home-connect.js)
+                const homeKey = home ? homeDropKey(why, { connected: swapped, os: DESKTOP.homeOs, last: homeWord }) : null;
+                if (homeKey && !homeRetries(homeKey)) return stopForHome(homeKey);
+                // It cannot be reached now: try again slowly (each try asks link)
+                if (homeKey) reconnectDelay = Math.max(reconnectDelay, HOME_RETRY_MS);
+                // Only the live connection (or the one replacing it) may trigger a reconnect
+                if (c === client || !swapped) scheduleReconnect();
+                if (homeKey) showHomeWord(homeKey);
+            };
+            c.onerror = (error) => onDrop(error);
+            c.onstatechange = (state) => { if (state === 5) onDrop('disconnected'); }; // DISCONNECTED
+            // The client does not always pass a closed tunnel on (a dropped WebSocket left the
+            // page "connected" on a frozen screen): watch the tunnel itself too
+            const watchTunnel = () => {
+                const onerror = newTunnel.onerror, onstatechange = newTunnel.onstatechange;
+                newTunnel.onerror = function (status) { if (onerror) onerror.call(this, status); onDrop(status); };
+                newTunnel.onstatechange = function (state) {
+                    if (onstatechange) onstatechange.call(this, state);
+                    if (state === Guacamole.Tunnel.State.CLOSED) onDrop('tunnel closed');
+                    // Nothing heard for 1.5 s: say so instead of a silent freeze; gone when
+                    // data flows again
+                    if (c === client && state === Guacamole.Tunnel.State.UNSTABLE) { linkSlow = true; showToast(tr('linkSlow'), '#f59e0b', 15000); }
+                    if (c === client && state === Guacamole.Tunnel.State.OPEN && linkSlow) { linkSlow = false; document.getElementById('toast').classList.remove('show'); }
+                };
+            };
+
+            // Remote -> local clipboard. guacamole-common-js hands over a stream, not a string.
+            c.onclipboard = function(stream, mimetype) {
+                if (!/^text\//.test(mimetype)) return;
+                const reader = new Guacamole.StringReader(stream);
+                let data = '';
+                reader.ontext = text => { data += text; };
+                reader.onend = () => {
+                    if (!data || data === lastSyncedText) return;
+                    lastSyncedText = data;
+                    showClipboard(data, 'clipFromDesktop');
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        navigator.clipboard.writeText(data).catch(e => console.warn('Clipboard write:', e));
+                    }
+                    showToast(tr('copiedFromRemote'), '#38bdf8', 2000);
+                };
+            };
+
+            const [reqW, reqH] = remoteSize();
+            fetch('/api/token?w=' + reqW + '&h=' + reqH + '&tab=' + encodeURIComponent(TAB_ID) + placeParams())
+                .then(res => {
+                    // Session expired: reloading the page goes through the USSO login
+                    if (res.status === 401) { location.reload(); throw new Error('login required'); }
+                    return res.json();
+                })
+                .then(data => {
+                    // No token (the computer is not running): retry later instead of a connection that must fail
+                    if (!data || !data.token) throw new Error('no connection token' + (data && data.error ? ': ' + data.error : ''));
+                    if (data.home) {
+                        // A home computer may have to be woken first (link waits for it, then
+                        // guacd shakes hands): wait longer than for a cloud computer, and say so,
+                        // unless the last try already said why it cannot be reached
+                        home = true;
+                        newTunnel.receiveTimeout = HOME_WAIT_MS;
+                        if (!oldClient && !homeWord) { showToast(tr('waking'), '#38bdf8', HOME_WAIT_MS); setConnectionState('waking'); }
+                    }
+                    // guacamole-lite builds the handshake 'audio' list from GUAC_AUDIO;
+                    // without it guacd assumes the browser can't play audio and sends none.
+                    const audioTypes = Guacamole.AudioPlayer.getSupportedTypes()
+                        .map(t => '&GUAC_AUDIO=' + encodeURIComponent(t)).join('');
+                    // Same for images: guacd sends WebP (much smaller than JPEG for the same
+                    // screen) only to a browser that says it can show it
+                    const imageTypes = SUPPORTS_WEBP ? '&GUAC_IMAGE=' + encodeURIComponent('image/webp') : '';
+                    // udesk_tab: which participant this desktop connection belongs to (gateway input gate)
+                    c.connect('token=' + encodeURIComponent(data.token) + audioTypes + imageTypes
+                        + '&udesk_tab=' + encodeURIComponent(TAB_ID) + placeParams('udesk_')
+                        // a home computer: this try's id, carried to link and the computer's log (plan 6)
+                        + (home ? '&udesk_request=' + homeRequestId() : ''));
+                    watchTunnel();          // after connect(): the client sets its own handlers there
+                })
+                .catch(err => onDrop(err));
+        }
+
+        // ---- Clipboard -----------------------------------------------------------
+        let lastSyncedText = '';
+
+        // Local -> remote. Guacamole.Client has no setClipboard(); clipboard data is a
+        // 'text/plain' stream written with a StringWriter.
+        // Characters beyond 16 bits (emoji): no key for them, and x11vnc's UTF-8 clipboard
+        // turned them into broken bytes (measured), so they are left out over VNC
+        const BEYOND_16_BITS = /[\u{10000}-\u{10FFFF}]/gu;
+        // The Android app reads the whole UTF-8 clipboard, emoji too (A1); other VNC servers do not.
+        // Returns whether anything was sent.
+        function sendClipboardToRemote(text) {
+            if (DESKTOP.protocol === 'vnc' && DESKTOP.homeOs !== 'android') text = text.replace(BEYOND_16_BITS, '');
+            if (!client || !text || !amEditor()) return false;     // only the editor's input reaches the desktop
+            lastSyncedText = text;
+            showClipboard(text, 'clipToDesktop');
+            const writer = new Guacamole.StringWriter(client.createClipboardStream('text/plain'));
+            writer.sendText(text);
+            writer.sendEnd();
+            return true;
+        }
+
+        // The panel's view of the clipboard: the last text that went either way
+        function showClipboard(text, statusKey) {
+            const box = document.getElementById('clip-text');
+            if (document.activeElement !== box) box.value = text;
+            const time = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+            document.getElementById('clip-status').textContent = tr(statusKey, time);
+        }
+
+        function clipSendToDesktop() {
+            const text = document.getElementById('clip-text').value;
+            if (!text) return showToast(tr('clipEmpty'), '#f59e0b', 2000);
+            if (!amEditor()) return viewerHint();
+            if (DESKTOP.clipboard === 'latin1' && NOT_LATIN1.test(text)) return showToast(tr('clipLatinOnly'), '#f59e0b', 6000);
+            sendClipboardToRemote(text);
+        }
+
+        function clipCopyToDevice() {
+            const box = document.getElementById('clip-text');
+            const done = () => showToast(tr('clipCopied'), '#22c55e', 2000);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(box.value).then(done).catch(() => showToast(tr('clipDenied'), '#ef4444'));
+            } else {
+                box.select();
+                document.execCommand('copy') ? done() : showToast(tr('clipDenied'), '#ef4444');
+            }
+        }
+
+        // A text field of the page itself (the clipboard box): its keys, clicks and pastes
+        // stay in the browser instead of going to the desktop
+        const isLocalField = (el) => !!(el && el.closest && el.closest('#sidebar textarea, #sidebar input:not([type=file]), #sidebar select, #files-dialog input'));
+
+        // Explicit permission request for Clipboard API on first user interaction
+        async function ensureClipboardPermission() {
+            try {
+                if (navigator.permissions && navigator.permissions.query) {
+                    await navigator.permissions.query({ name: 'clipboard-read' });
+                    await navigator.permissions.query({ name: 'clipboard-write' });
+                }
+            } catch(e) {}
+        }
+        window.addEventListener('click', ensureClipboardPermission, { once: true });
+        window.addEventListener('touchstart', ensureClipboardPermission, { once: true });
+
+        // Sync the local clipboard to the remote when the tab gets focus
+        window.addEventListener('focus', () => {
+            if (navigator.clipboard && navigator.clipboard.readText) {
+                navigator.clipboard.readText().then(text => {
+                    if (text && text !== lastSyncedText) sendClipboardToRemote(text);
+                }).catch(() => {});
+            }
+        });
+
+        // ---- Typing and pasting on the remote -------------------------------------
+        // Persian: xrdp (Debian build) drops Unicode key events, so a Persian character
+        // is sent as the key that produces it on the server's "ir" layout, while
+        // Right Alt is held (XKB grp:switch = temporary Persian group). FA_KEYMAP is
+        // generated from the desktop keymap by tools/gen-fa-keymap.py.
+        // Windows takes Unicode key events: any character goes as itself (keysym
+        // 0x01000000 | codepoint; guacd sends keysyms with no key as Unicode), whatever
+        // keyboard layout Windows has.
+        const KS_ALT_R = 0xffea, KS_MODE_SWITCH = 0xff7e, KS_SHIFT_L = 0xffe1, KS_SHIFT_R = 0xffe2, KS_INSERT = 0xff63;
+        let localKeyboard = null;           // Guacamole.Keyboard, set in setupInput()
+        const FA_NORMALIZE = { '\u0643': '\u06a9', '\u064a': '\u06cc' }; // Arabic kaf/yeh -> Persian
+
+        function tapKey(keysym) {
+            if (!client || !amEditor()) return;
+            if (winTyping) return enqueueWindowsKeys([keysym]);   // keep the order behind queued text
+            client.sendKeyEvent(1, keysym);
+            client.sendKeyEvent(0, keysym);
+        }
+
+        // Windows: typed text goes through one paced queue. Measured on Windows 11 (test
+        // VM, Notepad): Unicode keys sent in one burst are lost after a few characters, and
+        // a Unicode key identical to the one just before it is taken as a repeat and dropped
+        // ("سس" came out "س"). 15 ms between keys and a Shift tap between two identical
+        // characters brought long Persian sentences through; 15 ms still lost one key in
+        // ~65 now and then, 25 ms did not (two full runs).
+        const WIN_KEY_GAP_MS = 25;
+        const winQueue = [];
+        let winTyping = false, lastUnicodeKey = null;
+        function enqueueWindowsKeys(keysyms) {
+            winQueue.push(...keysyms);
+            if (!winTyping) drainWindowsKeys();
+        }
+        async function drainWindowsKeys() {
+            winTyping = true;
+            while (winQueue.length) {
+                const ks = winQueue.shift();
+                if (!client || !amEditor()) { winQueue.length = 0; break; }
+                const unicode = (ks & 0xff000000) === 0x01000000;
+                if (unicode && ks === lastUnicodeKey) {
+                    client.sendKeyEvent(1, KS_SHIFT_L);
+                    client.sendKeyEvent(0, KS_SHIFT_L);
+                    if (localKeyboard && localKeyboard.modifiers.shift) client.sendKeyEvent(1, KS_SHIFT_L);
+                }
+                lastUnicodeKey = unicode ? ks : null;
+                client.sendKeyEvent(1, ks);
+                client.sendKeyEvent(0, ks);
+                await new Promise(r => setTimeout(r, WIN_KEY_GAP_MS));
+            }
+            winTyping = false;
+        }
+
+        // Keyboard 'unicode' (Windows, most VNC servers): every character in order through
+        // the paced queue; ASCII as its key, anything else as a Unicode key; characters
+        // beyond 16 bits (emoji) are pasted. A VNC server like TigerVNC maps any keysym
+        // itself (measured: Persian came through). noPaste: never paste (see pasteOnRemote).
+        function typeTextAsUnicodeKeys(text, noPaste) {
+            const keys = [];
+            let unmapped = '';
+            for (const raw of text.replace(/\r\n?/g, '\n')) {
+                const control = { '\n': 0xff0d, '\t': 0xff09 }[raw];
+                if (control) { keys.push(control); continue; }
+                let ch = FA_NORMALIZE[raw] || raw;
+                let cp = ch.codePointAt(0);
+                if (cp >= 0x660 && cp <= 0x669) cp = cp - 0x660 + 0x6f0;          // Arabic -> Persian digits
+                if (cp < 0x80 || (cp >= 0xa0 && cp <= 0xff)) keys.push(cp);
+                else if (cp <= 0xffff) keys.push(0x01000000 | cp);
+                else unmapped += ch;
+            }
+            enqueueWindowsKeys(keys);
+            if (unmapped && !noPaste) pasteOnRemote(unmapped);
+        }
+
+        // Keyboard 'layout' (the Plasma desktop, us,ir): Persian as its Latin key with the
+        // Persian group held. The group key is Right Alt over RDP; over VNC it is the keysym
+        // that key carries in this layout, Mode_switch (x11vnc presses keys by keysym and
+        // has no Alt_R here; measured: Alt_R typed "md" for "پی", Mode_switch typed "پی")
+        function typeTextOnRemote(text, noPaste) {
+            if (!client) return;
+            if (!amEditor()) return viewerHint();
+            if (DESKTOP.keyboard === 'unicode') return typeTextAsUnicodeKeys(text, noPaste);
+            const groupKey = DESKTOP.protocol === 'vnc' ? KS_MODE_SWITCH : KS_ALT_R;
+            let unmapped = '';
+            for (const raw of text.replace(/\r\n?/g, '\n')) {
+                // Enter/Tab reach here as text when an input method (IBus on Linux, macOS
+                // input sources, phone keyboards) reports keyCode 229, which
+                // Guacamole.Keyboard ignores. Their codepoints are not the key keysyms.
+                const control = { '\n': 0xff0d, '\t': 0xff09 }[raw];
+                if (control) { tapKey(control); continue; }
+                let ch = FA_NORMALIZE[raw] || raw;
+                const cp = ch.codePointAt(0);
+                if (cp >= 0x660 && cp <= 0x669) ch = String.fromCodePoint(cp - 0x660 + 0x6f0); // Arabic -> Persian digits
+                if (cp < 0x80 || (cp >= 0xa0 && cp <= 0xff)) {
+                    tapKey(cp);                     // ASCII/Latin-1 keysym == codepoint
+                    continue;
+                }
+                const fa = window.FA_KEYMAP && window.FA_KEYMAP[ch];
+                if (fa) {
+                    const [keysym, shift] = fa;
+                    // Right Alt switches the group only without Shift: with Shift held it is
+                    // Multi_key (XKB level 2), and "ژ" (Shift+C) came out as "C". Release
+                    // Shift first; guacd re-adds it for shifted keysyms like "C".
+                    client.sendKeyEvent(0, KS_SHIFT_L);
+                    client.sendKeyEvent(0, KS_SHIFT_R);
+                    client.sendKeyEvent(1, groupKey);
+                    if (shift) client.sendKeyEvent(1, KS_SHIFT_L);
+                    tapKey(keysym);
+                    if (shift) client.sendKeyEvent(0, KS_SHIFT_L);
+                    client.sendKeyEvent(0, groupKey);
+                    // Restore Shift if the user still holds it (e.g. Shift+arrow next)
+                    if (localKeyboard && localKeyboard.modifiers.shift) client.sendKeyEvent(1, KS_SHIFT_L);
+                } else {
+                    unmapped += ch;                 // e.g. emoji: no key for it
+                }
+            }
+            if (unmapped && !noPaste) pasteOnRemote(unmapped);
+        }
+
+        // Put text on the remote clipboard, then press paste there (Shift+Insert works in
+        // Qt, GTK, Chrome and terminals). The short delay lets the clipboard arrive first.
+        // A Latin-1 clipboard (VNC by default; measured with TigerVNC: Persian arrived as
+        // "?", and guacd's UTF-8 setting as mojibake): there, other text is typed instead,
+        // without characters beyond 16 bits (emoji), and without pasting what has no key
+        // (that would come back here)
+        const NOT_LATIN1 = /[^\x00-\xff]/;
+        function pasteOnRemote(text) {
+            if (!client || !text) return;
+            if (!amEditor()) return viewerHint();
+            if (DESKTOP.clipboard === 'latin1' && NOT_LATIN1.test(text)) return typeTextOnRemote(text.replace(BEYOND_16_BITS, ''), true);
+            // Nothing sent (only emoji for a VNC server): no paste key, it would paste the old clipboard
+            if (!sendClipboardToRemote(text)) return;
+            setTimeout(() => {
+                if (!client) return;
+                client.sendKeyEvent(1, KS_SHIFT_L);
+                tapKey(KS_INSERT);
+                client.sendKeyEvent(0, KS_SHIFT_L);
+            }, 250);
+        }
+
+        // ---- Pasting files and images ---------------------------------------------
+        // RDP clipboard carries text only. The gateway saves the files to Downloads and
+        // the desktop's udesk-clipd puts them on the X clipboard (an image as an image,
+        // files as a file list); once it has, press Ctrl+V on the remote. If the desktop
+        // agent is missing the files still land in Downloads.
+        function uploadFiles(files, toRemoteClipboard) {
+            // Files go onto the owner's desktop: the owner, or the editor while editing
+            if (!mayUseDesktopData() || (toRemoteClipboard && !amEditor())) { viewerHint(); return Promise.resolve(); }
+            if (DESKTOP.filesOff === 'android_restart') { showToast(tr('filesAndroidRestart'), '#f59e0b', 8000); return Promise.resolve(); }
+            const formData = new FormData();
+            for (const f of files) formData.append('files', f);
+            showToast(tr('uploading', files.length), '#38bdf8', 3000);
+            return fetch((toRemoteClipboard ? '/api/clipboard-files' : '/api/upload') + filesQuery(), { method: 'POST', body: formData })
+                .then(res => res.json())
+                .then(data => {
+                    if (data.reason === 'android_restart') return showToast(tr('filesAndroidRestart'), '#f59e0b', 8000);
+                    if (data.reason === 'android_starting') return showToast(tr('filesAndroidStarting'), '#f59e0b', 6000);
+                    if (!data.success) throw new Error('upload failed');
+                    if (toRemoteClipboard && data.clipboard && client) {
+                        client.sendKeyEvent(1, 0xffe3);   // Ctrl+V
+                        tapKey(0x76);
+                        client.sendKeyEvent(0, 0xffe3);
+                        showToast(tr('pasted'), '#22c55e', 2000);
+                    } else {
+                        showToast(tr('uploaded' + filesFolder(), data.count), '#22c55e', 3000);
+                    }
+                })
+                .catch(() => showToast(tr('uploadFailed'), '#ef4444'));
+        }
+
+        // Screenshots and copied images arrive with a generic name ("image.png"): make it unique
+        function nameClipboardFile(f) {
+            if (f.name && !/^image\.\w+$/i.test(f.name)) return f;
+            const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+            const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+            return new File([f], 'pasted-' + stamp + '.' + ext, { type: f.type });
+        }
+
+        function clipboardFiles(e) {
+            const cd = e.clipboardData || window.clipboardData;
+            const out = [];
+            for (const item of (cd && cd.items) || []) {
+                if (item.kind === 'file') {
+                    const f = item.getAsFile();
+                    if (f) out.push(nameClipboardFile(f));
+                }
+            }
+            return out;
+        }
+
+        // Files win over text: copying a file in Finder/Explorer also puts its bare name
+        // on the clipboard as text, which is not what the user wants pasted.
+        function handlePaste(e) {
+            const files = clipboardFiles(e);
+            if (files.length) {
+                e.preventDefault();
+                uploadFiles(files, true);
+                return;
+            }
+            const text = (e.clipboardData || window.clipboardData).getData('text');
+            if (text) {
+                pasteOnRemote(text);
+                showToast(tr('textPasted'), '#22c55e', 2000);
+            }
+        }
+
+        // ---- Input (set up once; always talks to the current `client`) ----------
+        function setupInput() {
+            const inputBridge = document.getElementById('input-bridge');
+            const displayElem = document.getElementById('display');
+
+            // Pointer input. States are in page (CSS) pixels: undo the pan and scale of
+            // applyView to get desktop pixels. Right after a pinch, no clicks: the trackpad
+            // reads a short two-finger gesture as a right click.
+            const sendPointer = (st) => {
+                if (!client) return;
+                const pinching = Date.now() < suppressClicksUntil;
+                const r = new Guacamole.Mouse.State((st.x - panX) / viewScale, (st.y - panY) / viewScale,
+                    st.left && !pinching, st.middle && !pinching, st.right && !pinching, st.up, st.down);
+                // Everyone's pointer is shown to the others; only the editor's reaches the desktop
+                sendPresenceMove(r.x, r.y);
+                if (isTrackpadMode) client.getDisplay().moveCursor(r.x, r.y);
+                if (!amEditor()) {
+                    if (r.left || r.right || r.middle || r.up || r.down) viewerHint();
+                    return;
+                }
+                client.sendMouseState(r);
+            };
+            const focusBridge = () => {
+                if (inputBridge && document.activeElement !== inputBridge
+                    && document.activeElement !== document.getElementById('hidden-keyboard-input')) inputBridge.focus();
+            };
+
+            if (!IS_TOUCH) {
+                // Mouse on the persistent container, so it survives reconnects
+                const mouse = new Guacamole.Mouse(displayElem);
+                mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = (st) => { sendPointer(st); focusBridge(); };
+            }
+
+            // Direct touch: tap = click where touched, long press = right click, drag = drag
+            const touchscreen = new Guacamole.Mouse.Touchscreen(displayElem);
+            touchscreen.onmousedown = touchscreen.onmouseup = touchscreen.onmousemove = (st) => {
+                if (!isTrackpadMode) sendPointer(st);
+            };
+
+            // Trackpad (overlay): 1 finger moves the cursor, tap = click, 2-finger tap =
+            // right click, 2-finger swipe = scroll, tap then drag = drag
+            const touchpad = new Guacamole.Mouse.Touchpad(document.getElementById('trackpad-overlay'));
+            touchpad.currentState.x = window.innerWidth / 2;
+            touchpad.currentState.y = window.innerHeight / 2;
+            touchpad.onmousedown = touchpad.onmouseup = touchpad.onmousemove = (st) => {
+                if (!isTrackpadMode) return;
+                // Natural scrolling (content follows the fingers), as on phones and macOS
+                sendPointer(new Guacamole.Mouse.State(st.x, st.y, st.left, st.middle, st.right, st.down, st.up));
+            };
+
+            const keyboard = new Guacamole.Keyboard(document);
+            localKeyboard = keyboard;
+            // Printable text goes through the input bridge 'input' event (keeps Persian/IME
+            // intact). Everything else (Enter, arrows, Backspace, Tab, Esc, F-keys, modifiers,
+            // Ctrl/Alt shortcuts) must be sent as a real key press here, otherwise the remote
+            // only ever sees key releases and ignores them.
+            const META_KEYSYMS = [0xffe7, 0xffe8, 0xffeb, 0xffec]; // Meta_L/R, Super_L/R
+            // Shortcuts follow the physical key, as on Windows and Linux (owner, 2026-11-01:
+            // Ctrl+A did not select all): with the Persian layout the browser reports Ctrl+ش,
+            // which the computer has no shortcut for; Ctrl+A is meant. The DOM event's code
+            // (KeyA, Digit1) is read before Guacamole's handler, in the capture phase.
+            let lastCode = null;
+            window.addEventListener('keydown', (e) => { lastCode = e.code; }, true);
+            const latinOf = (code) => {
+                const m = /^(?:Key([A-Z])|Digit(\d))$/.exec(code || '');
+                return m ? (m[1] ? m[1].toLowerCase() : m[2]).charCodeAt(0) : null;
+            };
+            const sentFor = new Map();      // keysym pressed -> keysym sent, so the release matches
+            keyboard.onkeydown = function(keysym) {
+                if (isLocalField(document.activeElement)) return true;
+                const mods = keyboard.modifiers;
+                // Mac Cmd: handled by the keydown interceptor below; Cmd+V must reach the
+                // browser so the native paste event fires on the input bridge
+                if (mods.meta || META_KEYSYMS.includes(keysym)) return true;
+                // Ctrl+V: same native paste path (in any layout)
+                if (mods.ctrl && (keysym === 0x76 || keysym === 0x56 || latinOf(lastCode) === 0x76)) return true;
+                const printable = keysym < 0xff00 || (keysym & 0xff000000) === 0x01000000;
+                if (printable && !mods.ctrl && !mods.alt) return true;
+                if (!amEditor()) { viewerHint(); return true; }
+                let sym = keysym;
+                // not AltGr (Ctrl+Alt): there the character itself is meant, e.g. € on a German layout
+                if (printable && !(mods.ctrl && mods.alt) && !(keysym >= 0x20 && keysym < 0x7f)) sym = latinOf(lastCode) || keysym;
+                sentFor.set(keysym, sym);
+                if (client) client.sendKeyEvent(1, sym);
+                return false;
+            };
+            keyboard.onkeyup = function(keysym) {
+                if (isLocalField(document.activeElement) || !amEditor()) return;
+                const sym = sentFor.has(keysym) ? sentFor.get(keysym) : keysym;
+                sentFor.delete(keysym);
+                if (client) client.sendKeyEvent(0, sym);
+            };
+
+            // Desktop: keep the hidden textarea focused so it receives typing and paste.
+            // Touch: never focus automatically; focusing a text field opens the soft
+            // keyboard, and every tap is also a click. The keyboard opens only via ⌨️.
+            if (!IS_TOUCH) {
+                inputBridge.focus();
+                window.addEventListener('click', (e) => { if (!isLocalField(e.target)) inputBridge.focus(); });
+            }
+
+            // Native paste (no permission prompt needed). Handled here only; the
+            // window-level paste listener ignores events from the bridge.
+            inputBridge.addEventListener('paste', function(e) {
+                e.preventDefault();
+                handlePaste(e);
+            });
+
+            // Text typed in the browser (any client layout) arrives here as characters.
+            inputBridge.addEventListener('input', function() {
+                const text = inputBridge.value;
+                inputBridge.value = '';
+                if (text) typeTextOnRemote(text);
+            });
+
+            // Mac Cmd key combinations -> Ctrl on the remote
+            window.addEventListener('keydown', function(e) {
+                if (!client || !e.metaKey || e.ctrlKey || isLocalField(e.target) || !amEditor()) return;
+                const keyLower = latinOf(e.code) ? String.fromCharCode(latinOf(e.code)) : e.key.toLowerCase();
+                const combo = { c: 0x0063, a: 0x0061 }[keyLower];
+                if (combo) {
+                    client.sendKeyEvent(1, 0xffe3); // Ctrl
+                    client.sendKeyEvent(1, combo);
+                    client.sendKeyEvent(0, combo);
+                    client.sendKeyEvent(0, 0xffe3);
+                    e.preventDefault();
+                }
+            });
+
+            window.addEventListener('paste', function(e) {
+                if (e.target === inputBridge || isLocalField(e.target)) return;
+                handlePaste(e);
+            });
+
+        }
+
+        // ---- Pinch zoom ---------------------------------------------------------------
+        // Capture phase on window, so this runs before the Touchscreen/Touchpad handlers.
+        // Direct touch: any two-finger gesture zooms and pans (Touchscreen ignores two
+        // fingers). Trackpad: two fingers also scroll, so it becomes a zoom only when the
+        // distance between the fingers changes; then the trackpad no longer sees it.
+        const PINCH_START = 24;             // px of finger spread change that starts a zoom
+        let pinch = null;                   // the two-finger gesture in progress
+        let suppressClicksUntil = 0;
+
+        function fingers(touches) {
+            const [a, b] = touches;
+            return {
+                d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+                x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2,
+            };
+        }
+        // The page's own controls keep their normal touch behavior
+        const isPageUi = (el) => !!(el && el.closest && el.closest('#sidebar, .mobile-fab, #elsewhere, #menu-trigger, #xkeys, #files-dialog'));
+
+        function startPinch(touches) {
+            pinch = { ...fingers(touches), zoom, panX, panY, zooming: !isTrackpadMode };
+        }
+
+        window.addEventListener('touchstart', (e) => {
+            if (e.touches.length === 2 && !isPageUi(e.target)) startPinch(e.touches);
+            else if (e.touches.length > 2) pinch = null;
+        }, { capture: true, passive: true });
+
+        window.addEventListener('touchmove', (e) => {
+            if (!pinch || e.touches.length !== 2) return;
+            e.preventDefault();             // iOS ignores user-scalable=no and zooms the page
+            const now = fingers(e.touches);
+            if (!pinch.zooming) {
+                if (Math.abs(now.d - pinch.d) < PINCH_START) return;   // a trackpad scroll
+                startPinch(e.touches);      // start from here, so the picture does not jump
+                pinch.zooming = true;
+                return;
+            }
+            e.stopPropagation();            // the trackpad must not scroll at the same time
+            moved = true;
+            zoom = Math.min(ZOOM_MAX, Math.max(1, pinch.zoom * now.d / pinch.d));
+            // The desktop point that was under the fingers stays under them
+            const k = zoom / pinch.zoom;
+            panX = now.x - (pinch.x - pinch.panX) * k;
+            panY = now.y - (pinch.y - pinch.panY) * k;
+            applyView();
+        }, { capture: true, passive: false });
+
+        const endPinch = (e) => {
+            if (!pinch || e.touches.length >= 2) return;
+            if (pinch.zooming) {
+                suppressClicksUntil = Date.now() + 400;
+                // Close to normal size: snap to it, but stay where the fingers left it
+                if (zoom < 1.05) { zoom = 1; applyView(); }
+            }
+            pinch = null;
+        };
+        window.addEventListener('touchend', endPinch, { capture: true, passive: true });
+        window.addEventListener('touchcancel', endPinch, { capture: true, passive: true });
+        // Safari's own pinch gesture (page zoom)
+        document.addEventListener('gesturestart', (e) => e.preventDefault());
+
+        // Trackpad mode: the overlay catches touches (Guacamole.Mouse.Touchpad, see setupInput)
+        // and the remote cursor is drawn, since there is no finger position to follow.
+        function applyPointerMode() {
+            document.getElementById('q-touch').setAttribute('aria-pressed', String(isTrackpadMode));
+            document.getElementById('q-touch-label').textContent = tr(isTrackpadMode ? 'qMouse' : 'qTouch');
+            document.getElementById('q-touch-label').dataset.i18n = isTrackpadMode ? 'qMouse' : 'qTouch';
+            document.getElementById('fab-trackpad').setAttribute('aria-pressed', String(isTrackpadMode));
+            document.getElementById('mode-hint').innerText = isTrackpadMode
+                ? tr('hintTrackpad') : tr('hintDirect');
+            document.getElementById('trackpad-overlay').classList.toggle('active', isTrackpadMode);
+            if (client) client.getDisplay().showCursor(isTrackpadMode);
+        }
+
+        function setPointerMode(trackpad) {
+            isTrackpadMode = trackpad;
+            applyPointerMode();
+        }
+
+        function toggleTrackpadMode() {
+            setPointerMode(!isTrackpadMode);
+            showToast(tr(isTrackpadMode ? 'modeTrackpad' : 'modeDirect'), '#38bdf8', 1500);
+        }
+
+        // Trigger native mobile keyboard
+        // ⌨️ toggles the phone keyboard (focus opens it, blur closes it)
+        function triggerNativeKeyboard() {
+            const input = document.getElementById('hidden-keyboard-input');
+            if (document.activeElement === input) {
+                input.blur();
+            } else {
+                input.focus();
+            }
+        }
+
+        // Phone soft keyboard: text goes through the same path as desktop typing
+        // (Persian included); Backspace/Enter only show up as input types, not text.
+        const phoneInput = document.getElementById('hidden-keyboard-input');
+        phoneInput.addEventListener('beforeinput', (e) => {
+            if (!client) return;
+            const special = { deleteContentBackward: 0xff08, insertLineBreak: 0xff0d, insertParagraph: 0xff0d }[e.inputType];
+            if (!special) return;
+            e.preventDefault();
+            if (xkMods.active().length) sendKeyWithModifiers(special);
+            else tapKey(special);
+        });
+        phoneInput.addEventListener('input', (e) => {
+            const text = e.target.value;
+            e.target.value = '';
+            if (!text) return;
+            // A modifier is on (special-keys bar): each character goes as its key with it
+            // (Ctrl + "c" = Ctrl+C, Ctrl + "ش" = Ctrl+A), until the modifiers are off
+            let rest = [...text];
+            while (rest.length && xkMods.active().length) {
+                const k = skKeyOf(rest[0], window.FA_KEYMAP);
+                if (!k) break;
+                sendKeyWithModifiers(k.keysym, k.shift);
+                rest.shift();
+            }
+            if (rest.length) typeTextOnRemote(rest.join(''));
+        });
+
+        // ---- Special keys above the phone keyboard --------------------------------------
+        // Owner 2026-11-02: Ctrl, Alt, Shift etc. on a phone. Shown while the phone keyboard
+        // is open, right above it. Modifiers: one tap = the next key only, two = locked,
+        // three = off, press and hold = while held (special-keys.js).
+        const xkMods = skModifiers();
+        const XK_HOLD_MS = 350, XK_REPEAT_DELAY = 400, XK_REPEAT_MS = 70;
+
+        function sendKeyWithModifiers(keysym, shift = false, extra = []) {
+            if (!client) return;
+            if (!amEditor()) return viewerHint();
+            const mods = [...new Set([...extra, ...xkMods.active()])];
+            for (const [pressed, ks] of skCombo(mods, keysym, shift)) client.sendKeyEvent(pressed, ks);
+            xkMods.used();
+            renderSpecialKeys();
+        }
+
+        function renderSpecialKeys() {
+            document.querySelectorAll('#xkeys [data-mod]').forEach((b) => {
+                const st = xkMods.state(b.dataset.mod);
+                b.dataset.state = st;
+                b.setAttribute('aria-pressed', String(st !== 'off'));
+            });
+        }
+
+        function placeSpecialKeys() {
+            const bar = document.getElementById('xkeys');
+            if (!bar.classList.contains('show')) return;
+            const v = window.visualViewport;
+            const bottom = v ? v.offsetTop + v.height : window.innerHeight;
+            bar.style.top = (bottom - bar.offsetHeight) + 'px';
+        }
+
+        function showSpecialKeys(show) {
+            const bar = document.getElementById('xkeys');
+            if (bar.classList.contains('show') === show) return;
+            bar.classList.toggle('show', show);
+            if (!show) { xkMods.clear(); if (xkLayer !== 'main') { xkLayer = 'main'; buildSpecialKeys(); } else renderSpecialKeys(); }
+            placeSpecialKeys();
+            applyView();
+        }
+
+        // Built again when the computer's details arrive (Ctrl+Alt+Del only on Windows).
+        // Two fixed rows (skLayout in special-keys.js); Fn swaps in the second layer.
+        let xkLayer = 'main';
+        function buildSpecialKeys() {
+            const layout = skLayout(DESKTOP.os)[xkLayer];
+            document.getElementById('xkeys').style.setProperty('--xk-cols', SK_COLUMNS);
+            ['xkeys-top', 'xkeys-bottom'].forEach((rowId, r) => {
+                const row = document.getElementById(rowId);
+                row.textContent = '';
+                for (const k of layout[r]) {
+                    if (!k) { row.appendChild(document.createElement('span')); continue; }
+                    const { label, kind, value, aria, repeat, extra } = k;
+                    const b = document.createElement('button');
+                    b.type = 'button';
+                    // A shortcut may break after each "+" so it fits a narrow key (Ctrl+Alt+ / Del)
+                    b.textContent = kind === 'combo' ? label.replaceAll('+', '+\u200b') : label;
+                    if (aria) b.setAttribute('aria-label', tr(aria));
+                    if (kind === 'mod') b.dataset.mod = value;
+                    if (kind === 'combo') { b.classList.add('xk-combo'); if (!aria) b.setAttribute('aria-label', label); }
+                    if ('←↑↓→⌨↵'.includes(label)) b.classList.add('xk-arrow');
+                    if (kind === 'fn') { b.classList.toggle('on', xkLayer === 'fn'); b.setAttribute('aria-pressed', String(xkLayer === 'fn')); }
+                    let holdTimer = null, repeatTimer = null, held = false;
+                    const stop = () => { clearTimeout(holdTimer); clearTimeout(repeatTimer); clearInterval(repeatTimer); holdTimer = repeatTimer = null; };
+                    // pointerdown keeps the focus in the hidden input, so the keyboard stays open
+                    b.addEventListener('pointerdown', (e) => {
+                        e.preventDefault();
+                        try { b.setPointerCapture(e.pointerId); } catch (err) {}
+                        if (kind === 'mod') {
+                            held = false;
+                            holdTimer = setTimeout(() => { held = true; xkMods.hold(value, true); renderSpecialKeys(); }, XK_HOLD_MS);
+                        } else if (kind === 'key') {
+                            sendKeyWithModifiers(value);
+                            if (repeat) repeatTimer = setTimeout(() => { repeatTimer = setInterval(() => sendKeyWithModifiers(value), XK_REPEAT_MS); }, XK_REPEAT_DELAY);
+                        } else if (kind === 'combo') {
+                            sendKeyWithModifiers(value, false, extra);
+                        }
+                    });
+                    const up = (e) => {
+                        stop();
+                        // Fn and ⌨ act on release: the bar is rebuilt or closed under the finger
+                        if (e.type === 'pointerup' && kind === 'fn') { xkLayer = xkLayer === 'fn' ? 'main' : 'fn'; buildSpecialKeys(); return; }
+                        if (e.type === 'pointerup' && kind === 'hide') { phoneInput.blur(); return; }
+                        if (kind !== 'mod') return;
+                        if (held) xkMods.hold(value, false); else xkMods.tap(value);
+                        held = false;
+                        renderSpecialKeys();
+                    };
+                    b.addEventListener('pointerup', up);
+                    b.addEventListener('pointercancel', up);
+                    row.appendChild(b);
+                }
+            });
+            renderSpecialKeys();
+        }
+
+        // The phone closed its keyboard by itself (back button, swipe down) while the hidden
+        // input kept the focus: let go of the focus, so the bar goes too and ⌨️ opens the
+        // keyboard again with one tap (skKeyboardWatch, owner 2026-11-13)
+        const xkKeyboard = skKeyboardWatch();
+        let xkWidth = window.innerWidth;
+        function watchPhoneKeyboard() {
+            const v = window.visualViewport;
+            if (!v) return;
+            if (window.innerWidth !== xkWidth) { xkWidth = window.innerWidth; xkKeyboard.reset(); }
+            if (xkKeyboard.update(window.innerHeight, v.height) === 'closed' && document.activeElement === phoneInput) phoneInput.blur();
+        }
+
+        function setupSpecialKeys() {
+            buildSpecialKeys();
+            if (!IS_TOUCH) return;
+            // The full height before any keyboard (some phones shrink the page with it)
+            watchPhoneKeyboard();
+            phoneInput.addEventListener('focus', () => { watchPhoneKeyboard(); showSpecialKeys(true); });
+            phoneInput.addEventListener('blur', () => showSpecialKeys(false));
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', () => { watchPhoneKeyboard(); placeSpecialKeys(); });
+                window.visualViewport.addEventListener('scroll', placeSpecialKeys);
+            }
+        }
+
+        // Device to Remote Clipboard sync
+        async function syncClipboardToRemote() {
+            try {
+                if (navigator.clipboard.read) {
+                    const files = [];
+                    let text = '';
+                    for (const item of await navigator.clipboard.read()) {
+                        const fileType = item.types.find(t => !t.startsWith('text/'));
+                        if (fileType) {
+                            const blob = await item.getType(fileType);
+                            files.push(nameClipboardFile(new File([blob], 'image.' + fileType.split('/')[1], { type: fileType })));
+                        } else if (item.types.includes('text/plain')) {
+                            text = await (await item.getType('text/plain')).text();
+                        }
+                    }
+                    if (files.length) { uploadFiles(files, true); return; }
+                    if (text && client) { pasteOnRemote(text); showToast(tr('pasted'), '#22c55e', 1500); }
+                    return;
+                }
+                const text = await navigator.clipboard.readText();
+                if (text && client) {
+                    pasteOnRemote(text);
+                    showToast(tr('pasted'), '#22c55e', 1500);
+                }
+            } catch (err) {
+                showToast(tr('clipDenied'), '#ef4444');
+            }
+        }
+
+        // Resize
+        let resizeTimeout = null;
+        let lastResizeWidth = window.innerWidth;
+        window.onresize = function() {
+            clearTimeout(resizeTimeout);
+            resizeTimeout = setTimeout(() => {
+                // On phones the soft keyboard shrinks only the height: don't reflow the desktop
+                if (IS_TOUCH && window.innerWidth === lastResizeWidth) { applyView(); return; }
+                lastResizeWidth = window.innerWidth;
+                if (zoom === 1) moved = false;  // turned the phone: center again
+                viewW = window.innerWidth;
+                viewH = window.innerHeight;
+                if (client && !isFixedRes() && amSizer()) client.sendSize(...remoteSize());
+                applyView();
+                if (document.getElementById('sidebar').classList.contains('open')) renderResOptions();
+            }, 300);
+        };
+
+        // Drag and drop upload handler
+        window.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            const overlay = document.getElementById('drop-overlay');
+            if (overlay) overlay.style.display = 'flex';
+        });
+
+        window.addEventListener('dragleave', (e) => {
+            if (e.relatedTarget === null) {
+                const overlay = document.getElementById('drop-overlay');
+                if (overlay) overlay.style.display = 'none';
+            }
+        });
+
+        window.addEventListener('drop', (e) => {
+            e.preventDefault();
+            const overlay = document.getElementById('drop-overlay');
+            if (overlay) overlay.style.display = 'none';
+
+            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                uploadFiles(e.dataTransfer.files).then(() => {
+                    if (document.getElementById('sidebar').classList.contains('open')) refreshFiles();
+                });
+            }
+        });
+
+        setupInput();
+        setupSpecialKeys();
+        startShare();
+    </script>
+</body>
+</html>

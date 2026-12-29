@@ -1,0 +1,120 @@
+{{- $domain := required "domain is required, for example --set domain=cloud.example.com" .Values.domain }}
+# The records of the computers. Kept when the release is removed
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gateway-data
+  annotations: {helm.sh/resource-policy: keep}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.gateway.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources: {requests: {storage: {{ .Values.gateway.storage }}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gateway, labels: {app: gateway}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}      # one database file: never two at once
+  selector: {matchLabels: {app: gateway}}
+  template:
+    metadata:
+      labels: {app: gateway}
+      annotations:
+        abrdesk/settings: {{ include "abrdesk.settings" . }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "abrdesk.pod" 1000 | nindent 6 }}
+      initContainers:
+        # Checks the settings and keeps the admin password's hash (web/bin/selfhost-setup.js)
+        - name: setup
+          image: {{ include "abrdesk.image" (dict "root" . "name" "web") }}
+          command: ["sh", "-c", "mkdir -p /app/data/setup && exec bun bin/selfhost-setup.js /app/data/setup"]
+          {{- include "abrdesk.least" . | nindent 10 }}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          env:
+            - {name: ABRDESK_DOMAIN, value: {{ $domain | quote }}}
+            - {name: AUTH_MODE, value: {{ ternary "oidc" "local" .Values.oidc.enabled }}}
+            - {name: ADMIN_EMAIL, value: {{ .Values.admin.email | quote }}}
+            {{- $s := include "abrdesk.secret" . }}
+            {{- range list "ORCH_TOKEN" "DESKTOP_SECRET" "GUAC_SECRET_KEY" "SESSION_SECRET" "ADMIN_PASSWORD" }}
+            - {name: {{ . }}, valueFrom: {secretKeyRef: {name: {{ $s }}, key: {{ . }}{{ if and (eq . "ADMIN_PASSWORD") $.Values.oidc.enabled }}, optional: true{{ end }}}}}
+            {{- end }}
+          volumeMounts: [{name: data, mountPath: /app/data}, {name: tmp, mountPath: /tmp}]
+      containers:
+        - name: gateway
+          image: {{ include "abrdesk.image" (dict "root" . "name" "web") }}
+          {{- include "abrdesk.least" . | nindent 10 }}
+          ports: [{name: http, containerPort: 3000}]
+          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
+          resources: {requests: {cpu: 100m, memory: 192Mi}, limits: {memory: 512Mi}}
+          env:
+            - {name: APP_URL, value: "https://{{ $domain }}"}
+            - {name: UDESK_DB, value: /app/data/udesk.db}
+            - {name: BUN_OPTIONS, value: --env-file=/app/data/setup/env}
+            - {name: ORCH_BACKEND, value: k8s}
+            - {name: ORCH_URL, value: "http://orchestrator:4000"}
+            - {name: GUACD_HOST, value: guacd}
+            - {name: FILES_URL, value: "http://files-proxy:8080"}
+            - {name: PANEL, value: "on"}
+            - {name: BILLING, value: "off"}
+            - {name: SESSION_HOURS, value: {{ .Values.gateway.sessionHours | quote }}}
+            - {name: AUTH_MODE, value: {{ ternary "oidc" "local" .Values.oidc.enabled }}}
+            {{- if .Values.oidc.enabled }}
+            - {name: OIDC_ISSUER, value: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}}
+            - {name: OIDC_CLIENT_ID, value: {{ required "oidc.clientId is required" .Values.oidc.clientId | quote }}}
+            - {name: OIDC_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: {{ $s }}, key: OIDC_CLIENT_SECRET}}}
+            - {name: OIDC_ADMIN_EMAILS, value: {{ .Values.oidc.adminEmails | quote }}}
+            {{- end }}
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts: [{name: data, mountPath: /app/data}, {name: tmp, mountPath: /tmp}]
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: gateway-data}}
+        - {name: tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gateway}
+spec:
+  selector: {app: gateway}
+  ports: [{name: http, port: 80, targetPort: http}]
+{{- with .Values.ingress.controllerNamespace }}
+---
+# Only the ingress controller: another pod could write any address in X-Forwarded-For, which the sign-in
+# limit counts by
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: gateway}
+spec:
+  endpointSelector: {matchLabels: {app: gateway}}
+  ingress:
+    - fromEndpoints: [{matchLabels: {k8s:io.kubernetes.pod.namespace: {{ . }}}}]
+      toPorts: [{ports: [{port: "3000", protocol: TCP}]}]
+{{- end }}
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: abrdesk
+  {{- with .Values.ingress.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  tls:
+    - hosts: [{{ $domain | quote }}]
+      {{- with .Values.ingress.tlsSecretName }}
+      secretName: {{ . }}
+      {{- end }}
+  rules:
+    - host: {{ $domain | quote }}
+      http:
+        paths: [{path: /, pathType: Prefix, backend: {service: {name: gateway, port: {name: http}}}}]
+{{- end }}
