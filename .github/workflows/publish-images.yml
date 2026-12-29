@@ -1,0 +1,53 @@
+# Builds the images and the Helm chart of one version from its tag and publishes them.
+# Runs only when this branch is pushed. A version that is in the registry already is not replaced.
+name: publish-images
+on:
+  push:
+    branches: [publish-images]
+permissions:
+  contents: read
+  packages: write
+env:
+  TAG: v1.82.0
+  REG: ghcr.io/abrdesk
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: web, context: web, args: "--build-arg ABRDESK_VERSION=1.82.0" }
+          - { name: orchestrator, context: ., args: "-f orchestrator/Dockerfile" }
+          - { name: firewall, context: deploy/selfhost/firewall, args: "" }
+          - { name: agent, context: desktop/agent, args: "" }
+          - { name: plasma, context: desktop/plasma, args: "" }
+    steps:
+      - name: Build and push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch "$TAG" "https://github.com/$GITHUB_REPOSITORY" src
+          cd src
+          ref=$REG/abrdesk-${{ matrix.name }}:${TAG#v}
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$ref" >/dev/null 2>&1; then echo "$ref is there already"; exit 0; fi
+          docker build ${{ matrix.args }} --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$ref" "${{ matrix.context }}"
+          docker push "$ref"
+  chart:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Package and push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch "$TAG" "https://github.com/$GITHUB_REPOSITORY" src
+          echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if helm show chart "oci://$REG/charts/abrdesk" --version "${TAG#v}" >/dev/null 2>&1; then echo "there already"; exit 0; fi
+          helm package src/deploy/helm/abrdesk
+          helm push "abrdesk-${TAG#v}.tgz" "oci://$REG/charts"
